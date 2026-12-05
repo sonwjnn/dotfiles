@@ -24,6 +24,6 @@
   },
   "terminal": {
     "title": true,
-    "copy": "manual"
+    "copy": "select"
   }
 }

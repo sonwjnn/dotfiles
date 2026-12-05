@@ -1,4 +1,5 @@
 {
+  "lastChangelogVersion": "1.8.0",
   "theme": "dark",
   "defaultProvider": "deepseek",
   "defaultModel": "deepseek-v4-flash",
@@ -124,5 +125,10 @@
       "deepseek/deepseek-flash": "max",
       "openai-codex/gpt-6.2-sol": "medium"
     }
+  },
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:pi-effort\",\"scope\":\"user\"}": "0.1.1",
+    "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.48.0",
+    "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.90.0"
   }
 }

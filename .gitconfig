@@ -1,5 +1,7 @@
+[user]
+	name = sonwjnn
+	email = nguyenlehoangson2106@gmail.com
 [pull]
-    rebase = true
-
+	rebase = true
 [rebase]
-    autoStash = true
+	autoStash = true

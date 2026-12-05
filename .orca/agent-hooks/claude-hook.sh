@@ -14,11 +14,19 @@ payload=$(if [ -x /bin/cat ]; then exec /bin/cat 2>/dev/null; fi; { command -p c
 if [ -z "$payload" ]; then
   exit 0
 fi
+orca_hook_tool_event= orca_hook_lc=${LC_ALL+1} orca_hook_lc_all=${LC_ALL-}
+orca_hook_tool_glob='*"tool_name":*' orca_hook_reuses=1; case "${OSTYPE-}" in darwin*) ;; '') [ ! -r /proc/self/stat ] || orca_hook_tool_glob='*' orca_hook_reuses= ;; *) orca_hook_tool_glob='*' orca_hook_reuses= ;; esac
+LC_ALL=C
 case "$payload" in
-  *'"hook_event_name":"PreToolUse"'*|*'"hook_event_name": "PreToolUse"'*) orca_hook_decides=claude-pre-tool-use-v1; max_time=8 ;;
-  *'"hook_event_name":"PermissionRequest"'*|*'"hook_event_name": "PermissionRequest"'*) if [ -n "${ORCA_HOOK_ASYNC:-}" ]; then printf '{}\n'; orca_hook_printed=1; else orca_hook_decides=claude-permission-request-v1; max_time=126; fi ;;
+  $orca_hook_tool_glob) orca_hook_tool_event=$orca_hook_reuses
+    case "$payload" in
+      *'"hook_event_name":"PreToolUse"'*|*'"hook_event_name": "PreToolUse"'*) orca_hook_decides=claude-pre-tool-use-v1; max_time=8 ;;
+      *'"hook_event_name":"PermissionRequest"'*|*'"hook_event_name": "PermissionRequest"'*) if [ -n "${ORCA_HOOK_ASYNC:-}" ]; then printf '{}\n'; orca_hook_printed=1; else orca_hook_decides=claude-permission-request-v1; max_time=126; fi ;;
+      *) printf '{}\n'; orca_hook_printed=1 ;;
+    esac ;;
   *) printf '{}\n'; orca_hook_printed=1 ;;
 esac
+if [ -n "$orca_hook_lc" ]; then LC_ALL=$orca_hook_lc_all; else unset LC_ALL; fi
 if [ -n "$GROK_HOOK_EVENT" ]; then
   exit 0
 fi
@@ -42,8 +50,10 @@ spool_hook_event() {
   [ "$spool_size" -lt 5242880 ] || return 0
   spool_now=$(date +%s 2>/dev/null || printf 0)
   spool_now=$((spool_now * 1000))
-  spool_json_escape() { printf %s "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/[[:cntrl:]]/ /g'; }
-  { printf '\n{"paneKey":"%s","tabId":"%s","worktreeId":"%s","env":"%s","version":"%s","launchToken":"%s","source":"%s","receivedAt":%s,"agentProcess":"%s","tmuxPane":"%s","payload":%s}\n' "$(spool_json_escape "${ORCA_PANE_KEY:-}")" "$(spool_json_escape "${ORCA_TAB_ID:-}")" "$(spool_json_escape "${ORCA_WORKTREE_ID:-}")" "$(spool_json_escape "${ORCA_AGENT_HOOK_ENV:-}")" "$(spool_json_escape "${ORCA_AGENT_HOOK_VERSION:-}")" "$(spool_json_escape "${ORCA_AGENT_LAUNCH_TOKEN:-}")" "$(spool_json_escape "claude")" "$spool_now" "$(spool_json_escape "${orca_agent_process:-}")" "$(spool_json_escape "${orca_tmux_pane:-}")" "$payload"; } >> "$spool_file" 2>/dev/null || :
+  spool_json_escape() { case "$1" in *[!A-Za-z0-9._:/-]*) printf %s "$1" | LC_ALL=C tr '\n' ' ' | LC_ALL=C sed 's/\\/\\\\/g; s/"/\\"/g; s/[[:cntrl:]]/ /g' ;; *) printf %s "$1" ;; esac; }
+  case "$payload" in *'
+'*) spool_payload=$(printf %s "$payload" | LC_ALL=C tr '\n' ' ') ;; *) spool_payload=$payload ;; esac
+  { printf '\n{"paneKey":"%s","tabId":"%s","worktreeId":"%s","env":"%s","version":"%s","launchToken":"%s","source":"%s","receivedAt":%s,"agentProcess":"%s","tmuxPane":"%s","payload":%s}\n' "$(spool_json_escape "${ORCA_PANE_KEY:-}")" "$(spool_json_escape "${ORCA_TAB_ID:-}")" "$(spool_json_escape "${ORCA_WORKTREE_ID:-}")" "$(spool_json_escape "${ORCA_AGENT_HOOK_ENV:-}")" "$(spool_json_escape "${ORCA_AGENT_HOOK_VERSION:-}")" "$(spool_json_escape "${ORCA_AGENT_LAUNCH_TOKEN:-}")" "$(spool_json_escape "claude")" "$spool_now" "$(spool_json_escape "${orca_agent_process:-}")" "$(spool_json_escape "${orca_tmux_pane:-}")" "$spool_payload"; } >> "$spool_file" 2>/dev/null || :
   chmod 600 "$spool_file" 2>/dev/null || :
 }
 if [ -n "$DEVIN_PROJECT_DIR" ]; then
@@ -52,6 +62,35 @@ fi
 if [ -n "$CLAUDE_JOB_DIR" ]; then
   exit 0
 fi
+orca_hook_cache_file() {
+  orca_hook_cache_path=
+  [ -r "${ORCA_AGENT_HOOK_ENDPOINT:-}" ] || return 1
+  orca_hook_cache_id=$ORCA_PANE_KEY
+  while :; do case "$orca_hook_cache_id" in *[/:]*) orca_hook_cache_id="${orca_hook_cache_id%%[/:]*}_${orca_hook_cache_id#*[/:]}" ;; *) break ;; esac; done
+  orca_hook_cache_path="${ORCA_AGENT_HOOK_ENDPOINT%/*}/hook-metadata/pane-$orca_hook_cache_id"
+}
+orca_hook_cache_read() {
+  orca_hook_cache_line= orca_hook_cache_agent=
+  [ -r "$orca_hook_cache_path" ] || return 0
+  { IFS= read -r orca_hook_cache_line; IFS= read -r orca_hook_cache_agent; } 2>/dev/null < "$orca_hook_cache_path"
+}
+orca_hook_cache_write() {
+  [ -d "${1%/*}" ] || mkdir -m 700 "${1%/*}" 2>/dev/null || return 0
+  printf '%s\n' "$2" ${3:+"$3"} 2>/dev/null > "$1.$$" && mv -f "$1.$$" "$1" 2>/dev/null || { true 2>/dev/null > "$1"; [ ! -e "$1.$$" ] || rm -f "$1.$$" 2>/dev/null; }
+}
+orca_hook_pack_metadata() {
+  orca_hook_meta_key="${#ORCA_PANE_KEY}:$ORCA_PANE_KEY ${#ORCA_TAB_ID}:$ORCA_TAB_ID ${#ORCA_AGENT_LAUNCH_TOKEN}:$ORCA_AGENT_LAUNCH_TOKEN ${#ORCA_WORKTREE_ID}:$ORCA_WORKTREE_ID ${#ORCA_AGENT_HOOK_ENV}:$ORCA_AGENT_HOOK_ENV ${#ORCA_AGENT_HOOK_VERSION}:$ORCA_AGENT_HOOK_VERSION"
+  orca_hook_meta_file= orca_hook_cache_agent=
+  if orca_hook_cache_file; then
+    orca_hook_meta_file=$orca_hook_cache_path
+    orca_hook_cache_read
+    orca_hook_metadata=${orca_hook_cache_line%% *}
+    [ -z "$orca_hook_metadata" ] || [ "${orca_hook_cache_line#* }" != "$orca_hook_meta_key" ] || return 0
+  fi
+  orca_hook_metadata=$(printf '%s\037%s\037%s\037%s\037%s\037%s' "$ORCA_PANE_KEY" "$ORCA_TAB_ID" "$ORCA_AGENT_LAUNCH_TOKEN" "$ORCA_WORKTREE_ID" "$ORCA_AGENT_HOOK_ENV" "$ORCA_AGENT_HOOK_VERSION" | base64 | tr -d '\n') && [ -n "$orca_hook_metadata" ] || return 1
+  [ -z "$orca_hook_meta_file" ] || orca_hook_cache_write "$orca_hook_meta_file" "$orca_hook_metadata $orca_hook_meta_key" "$orca_hook_cache_agent"
+  return 0
+}
 orca_agent_process= orca_agent_pid="${ORCA_HOOK_AGENT_PID:-}"
 orca_agent_stat_fields() { orca_agent_ppid=${2-}; orca_agent_start=${20-}; }
 [ -z "${ORCA_PANE_KEY:-}" ] || case "$orca_agent_pid" in ""|*[!0-9]*) ;; *)
@@ -72,18 +111,31 @@ orca_agent_stat_fields() { orca_agent_ppid=${2-}; orca_agent_start=${20-}; }
     case "$orca_agent_start" in ""|*[!0-9]*) ;; *)
       [ -z "$orca_agent_boot" ] || orca_agent_process="{\"pid\":$orca_agent_pid,\"platform\":\"linux\",\"startTime\":\"$orca_agent_boot:$orca_agent_start\"}" ;; esac
   elif case "${OSTYPE-}" in darwin*) ;; *) [ "$(uname -s 2>/dev/null)" = Darwin ] ;; esac; then
-    orca_agent_cmdline=$(exec /bin/ps -p "$orca_agent_pid" -o ppid=,args= 2>/dev/null)
-    orca_agent_cmdline=${orca_agent_cmdline#"${orca_agent_cmdline%%[! ]*}"}
-    orca_agent_ppid=${orca_agent_cmdline%% *}
-    orca_agent_cmdline=${orca_agent_cmdline#* }
-    orca_agent_cmdline=${orca_agent_cmdline#"${orca_agent_cmdline%%[! ]*}"}
-    case "${orca_agent_cmdline%% *}" in sh|*/sh|dash|*/dash|bash|*/bash|zsh|*/zsh)
-      case "$orca_agent_cmdline" in *ORCA_HOOK_AGENT_PID=*)
-        case "$orca_agent_ppid" in ""|0|1|*[!0-9]*) ;; *) orca_agent_pid=$orca_agent_ppid ;; esac ;; esac ;; esac
-    orca_agent_start=$(TZ=UTC0 LC_ALL=C exec /bin/ps -p "$orca_agent_pid" -o lstart= 2>/dev/null)
-    orca_agent_start=${orca_agent_start#"${orca_agent_start%%[! ]*}"}
-    orca_agent_start=${orca_agent_start%"${orca_agent_start##*[! ]}"}
-    [ -z "$orca_agent_start" ] || orca_agent_process="{\"pid\":$orca_agent_pid,\"platform\":\"darwin\",\"startTime\":\"$orca_agent_start\"}"
+    orca_agent_cache= orca_agent_cached= orca_agent_header= orca_agent_key="$orca_agent_pid ${#ORCA_AGENT_LAUNCH_TOKEN}:${ORCA_AGENT_LAUNCH_TOKEN:-}"
+    if orca_hook_cache_file; then
+      orca_agent_cache=$orca_hook_cache_path
+      orca_hook_cache_read
+      orca_agent_header=$orca_hook_cache_line orca_agent_cached=$orca_hook_cache_agent
+    fi
+    case "${orca_hook_tool_event:-}:$orca_agent_cached" in "1:$orca_agent_key {\"pid\":$orca_agent_pid,\"platform\":\"darwin\",\"startTime\":\""?*'"}') orca_agent_process=${orca_agent_cached#"$orca_agent_key "} ;; esac
+    if [ -z "$orca_agent_process" ]; then
+      orca_agent_cmdline=$(exec /bin/ps -p "$orca_agent_pid" -o ppid=,args= 2>/dev/null)
+      orca_agent_cmdline=${orca_agent_cmdline#"${orca_agent_cmdline%%[! ]*}"}
+      orca_agent_ppid=${orca_agent_cmdline%% *}
+      orca_agent_cmdline=${orca_agent_cmdline#* }
+      orca_agent_cmdline=${orca_agent_cmdline#"${orca_agent_cmdline%%[! ]*}"}
+      case "${orca_agent_cmdline%% *}" in sh|*/sh|dash|*/dash|bash|*/bash|zsh|*/zsh)
+        case "$orca_agent_cmdline" in *ORCA_HOOK_AGENT_PID=*)
+          case "$orca_agent_ppid" in ""|0|1|*[!0-9]*) ;; *) orca_agent_pid=$orca_agent_ppid ;; esac ;; esac ;; esac
+      orca_agent_start=$(TZ=UTC0 LC_ALL=C exec /bin/ps -p "$orca_agent_pid" -o lstart= 2>/dev/null)
+      orca_agent_start=${orca_agent_start#"${orca_agent_start%%[! ]*}"}
+      orca_agent_start=${orca_agent_start%"${orca_agent_start##*[! ]}"}
+      [ -z "$orca_agent_start" ] || orca_agent_process="{\"pid\":$orca_agent_pid,\"platform\":\"darwin\",\"startTime\":\"$orca_agent_start\"}"
+      orca_agent_owner=${orca_agent_cached%% *}
+      case "$orca_agent_owner" in ""|*[!0-9]*|"$orca_agent_pid") ;; *) ! kill -0 "$orca_agent_owner" 2>/dev/null || orca_agent_cache= ;; esac
+      orca_agent_record=${orca_agent_process:+"$orca_agent_key $orca_agent_process"}
+      [ ! -f "$orca_agent_cache" ] || [ "$orca_agent_pid" != "${ORCA_HOOK_AGENT_PID:-}" ] || [ "$orca_agent_cached" = "$orca_agent_record" ] || orca_hook_cache_write "$orca_agent_cache" "$orca_agent_header" "$orca_agent_record"
+    fi
   fi ;;
 esac
 orca_tmux_pane=
@@ -97,24 +149,6 @@ if [ -z "$ORCA_AGENT_HOOK_PORT" ] || [ -z "$ORCA_AGENT_HOOK_TOKEN" ] || [ -z "$O
   spool_hook_event
   exit 0
 fi
-orca_hook_pack_metadata() {
-  orca_hook_meta_key="${#ORCA_PANE_KEY}:$ORCA_PANE_KEY ${#ORCA_TAB_ID}:$ORCA_TAB_ID ${#ORCA_AGENT_LAUNCH_TOKEN}:$ORCA_AGENT_LAUNCH_TOKEN ${#ORCA_WORKTREE_ID}:$ORCA_WORKTREE_ID ${#ORCA_AGENT_HOOK_ENV}:$ORCA_AGENT_HOOK_ENV ${#ORCA_AGENT_HOOK_VERSION}:$ORCA_AGENT_HOOK_VERSION"
-  orca_hook_meta_file=
-  if [ -r "${ORCA_AGENT_HOOK_ENDPOINT:-}" ]; then
-    orca_hook_meta_id=$ORCA_PANE_KEY
-    while :; do case "$orca_hook_meta_id" in *[/:]*) orca_hook_meta_id="${orca_hook_meta_id%%[/:]*}_${orca_hook_meta_id#*[/:]}" ;; *) break ;; esac; done
-    orca_hook_meta_file="${ORCA_AGENT_HOOK_ENDPOINT%/*}/hook-metadata/pane-$orca_hook_meta_id"
-    orca_hook_meta_line=
-    IFS= read -r orca_hook_meta_line 2>/dev/null < "$orca_hook_meta_file"
-    orca_hook_metadata=${orca_hook_meta_line%% *}
-    [ -z "$orca_hook_metadata" ] || [ "${orca_hook_meta_line#* }" != "$orca_hook_meta_key" ] || return 0
-  fi
-  orca_hook_metadata=$(printf '%s\037%s\037%s\037%s\037%s\037%s' "$ORCA_PANE_KEY" "$ORCA_TAB_ID" "$ORCA_AGENT_LAUNCH_TOKEN" "$ORCA_WORKTREE_ID" "$ORCA_AGENT_HOOK_ENV" "$ORCA_AGENT_HOOK_VERSION" | base64 | tr -d '\n') && [ -n "$orca_hook_metadata" ] || return 1
-  [ -n "$orca_hook_meta_file" ] || return 0
-  [ -d "${orca_hook_meta_file%/*}" ] || mkdir -m 700 "${orca_hook_meta_file%/*}" 2>/dev/null || return 0
-  printf '%s %s\n' "$orca_hook_metadata" "$orca_hook_meta_key" 2>/dev/null > "$orca_hook_meta_file.$$" && mv -f "$orca_hook_meta_file.$$" "$orca_hook_meta_file" 2>/dev/null
-  return 0
-}
 if [ -z "$orca_hook_decides" ]; then
 if [ "${ORCA_AGENT_HOOK_TRANSPORT:-}" = "raw-json-v1" ] && command -v base64 >/dev/null 2>&1 && command -v tr >/dev/null 2>&1; then
   orca_hook_pack_metadata && \

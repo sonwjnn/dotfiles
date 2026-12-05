@@ -382,6 +382,11 @@ run = ['layout tiling', 'move-node-to-workspace 0']
 check-further-callbacks = true
 
 [[on-window-detected]]
+if.app-id = 'rocks.spotifast.Spotifast'
+run = ['layout tiling', 'move-node-to-workspace 0']
+check-further-callbacks = true
+
+[[on-window-detected]]
 if.app-id = 'com.bitwarden.desktop'
 run = ['layout floating']
 
