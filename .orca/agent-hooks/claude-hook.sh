@@ -76,19 +76,37 @@ orca_hook_cache_read() {
 }
 orca_hook_cache_write() {
   [ -d "${1%/*}" ] || mkdir -m 700 "${1%/*}" 2>/dev/null || return 0
+  umask 077
   printf '%s\n' "$2" ${3:+"$3"} 2>/dev/null > "$1.$$" && mv -f "$1.$$" "$1" 2>/dev/null || { true 2>/dev/null > "$1"; [ ! -e "$1.$$" ] || rm -f "$1.$$" 2>/dev/null; }
+}
+orca_hook_meta_curl_write() {
+  [ -d "${1%/*}" ] || mkdir -m 700 "${1%/*}" 2>/dev/null || return 1
+  umask 077
+  printf 'header = "X-Orca-Agent-Hook-Meta: %s"\n' "$2" 2>/dev/null > "$1.curl.$$" && mv -f "$1.curl.$$" "$1.curl" 2>/dev/null || { rm -f "$1.curl" "$1.curl.$$" 2>/dev/null; return 1; }
 }
 orca_hook_pack_metadata() {
   orca_hook_meta_key="${#ORCA_PANE_KEY}:$ORCA_PANE_KEY ${#ORCA_TAB_ID}:$ORCA_TAB_ID ${#ORCA_AGENT_LAUNCH_TOKEN}:$ORCA_AGENT_LAUNCH_TOKEN ${#ORCA_WORKTREE_ID}:$ORCA_WORKTREE_ID ${#ORCA_AGENT_HOOK_ENV}:$ORCA_AGENT_HOOK_ENV ${#ORCA_AGENT_HOOK_VERSION}:$ORCA_AGENT_HOOK_VERSION"
-  orca_hook_meta_file= orca_hook_cache_agent=
+  orca_hook_meta_file= orca_hook_meta_curl= orca_hook_cache_agent=
   if orca_hook_cache_file; then
     orca_hook_meta_file=$orca_hook_cache_path
     orca_hook_cache_read
     orca_hook_metadata=${orca_hook_cache_line%% *}
-    [ -z "$orca_hook_metadata" ] || [ "${orca_hook_cache_line#* }" != "$orca_hook_meta_key" ] || return 0
+    if [ -n "$orca_hook_metadata" ] && [ "${orca_hook_cache_line#* }" = "$orca_hook_meta_key" ]; then
+      orca_hook_meta_curl_line=
+      [ ! -r "$orca_hook_meta_file.curl" ] || { IFS= read -r orca_hook_meta_curl_line; } 2>/dev/null < "$orca_hook_meta_file.curl"
+      if [ "$orca_hook_meta_curl_line" = "header = \"X-Orca-Agent-Hook-Meta: $orca_hook_metadata\"" ] || orca_hook_meta_curl_write "$orca_hook_meta_file" "$orca_hook_metadata"; then
+        orca_hook_meta_curl="$orca_hook_meta_file.curl"
+      fi
+      return 0
+    fi
   fi
   orca_hook_metadata=$(printf '%s\037%s\037%s\037%s\037%s\037%s' "$ORCA_PANE_KEY" "$ORCA_TAB_ID" "$ORCA_AGENT_LAUNCH_TOKEN" "$ORCA_WORKTREE_ID" "$ORCA_AGENT_HOOK_ENV" "$ORCA_AGENT_HOOK_VERSION" | base64 | tr -d '\n') && [ -n "$orca_hook_metadata" ] || return 1
-  [ -z "$orca_hook_meta_file" ] || orca_hook_cache_write "$orca_hook_meta_file" "$orca_hook_metadata $orca_hook_meta_key" "$orca_hook_cache_agent"
+  if [ -n "$orca_hook_meta_file" ]; then
+    if orca_hook_meta_curl_write "$orca_hook_meta_file" "$orca_hook_metadata"; then
+      orca_hook_meta_curl="$orca_hook_meta_file.curl"
+    fi
+    orca_hook_cache_write "$orca_hook_meta_file" "$orca_hook_metadata $orca_hook_meta_key" "$orca_hook_cache_agent"
+  fi
   return 0
 }
 orca_agent_process= orca_agent_pid="${ORCA_HOOK_AGENT_PID:-}"
@@ -151,66 +169,122 @@ if [ -z "$ORCA_AGENT_HOOK_PORT" ] || [ -z "$ORCA_AGENT_HOOK_TOKEN" ] || [ -z "$O
 fi
 if [ -z "$orca_hook_decides" ]; then
 if [ "${ORCA_AGENT_HOOK_TRANSPORT:-}" = "raw-json-v1" ] && command -v base64 >/dev/null 2>&1 && command -v tr >/dev/null 2>&1; then
-  orca_hook_pack_metadata && \
-  printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/claude" \
-    --connect-timeout "${connect_timeout:-0.5}" --max-time "${max_time:-1.5}" \
-    --noproxy "127.0.0.1" \
-    -H "Content-Type: application/json" \
-    -H "X-Orca-Agent-Hook-Token: ${ORCA_AGENT_HOOK_TOKEN}" \
-    -H "X-Orca-Agent-Hook-Meta-Encoding: base64" \
-    -H "X-Orca-Agent-Hook-Meta: ${orca_hook_metadata}" \
-    -H "X-Orca-Agent-Process: ${orca_agent_process:-}" \
-    -H "X-Orca-Tmux-Pane: ${orca_tmux_pane:-}" \
-    -H "X-Orca-Hook-Decision: ${orca_hook_decides:-}" \
-    --data-binary @-
+  orca_hook_pack_metadata && {
+    orca_hook_token_cfg=
+    case "${ORCA_AGENT_HOOK_ENDPOINT:-}" in (*/*)
+      orca_hook_token_cfg_cand="${ORCA_AGENT_HOOK_ENDPOINT%/*}/endpoint.curl"
+      orca_hook_token_cfg_line=
+      [ ! -r "$orca_hook_token_cfg_cand" ] || { IFS= read -r orca_hook_token_cfg_line; } 2>/dev/null < "$orca_hook_token_cfg_cand"
+      [ "$orca_hook_token_cfg_line" != "header = \"X-Orca-Agent-Hook-Token: $ORCA_AGENT_HOOK_TOKEN\"" ] || orca_hook_token_cfg="$orca_hook_token_cfg_cand"
+    ;; esac
+    if [ -n "$orca_hook_token_cfg" ] && [ -n "${orca_hook_meta_curl:-}" ] && [ -r "$orca_hook_meta_curl" ]; then
+      printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/claude" \
+        --connect-timeout "${connect_timeout:-0.5}" --max-time "${max_time:-1.5}" \
+        --noproxy "127.0.0.1" \
+        -K "$orca_hook_token_cfg" \
+        -K "$orca_hook_meta_curl" \
+        -H "Content-Type: application/json" \
+        -H "X-Orca-Agent-Hook-Meta-Encoding: base64" \
+        -H "X-Orca-Agent-Process: ${orca_agent_process:-}" \
+        -H "X-Orca-Tmux-Pane: ${orca_tmux_pane:-}" \
+        -H "X-Orca-Hook-Decision: ${orca_hook_decides:-}" \
+        --data-binary @-
+    else
+      orca_curl_fd=/dev/fd/3; [ -d /dev/fd ] || orca_curl_fd=/proc/self/fd/3
+      orca_curl_tok="$ORCA_AGENT_HOOK_TOKEN"
+      case "$orca_curl_tok" in (*[!A-Za-z0-9._:/-]*) orca_curl_tok=$(printf '%s' "$orca_curl_tok" | LC_ALL=C tr '\r\n' '  ' | LC_ALL=C sed 's/\\/\\\\/g; s/"/\\"/g') ;; esac
+      printf 'header = "X-Orca-Agent-Hook-Token: %s"\nheader = "X-Orca-Agent-Hook-Meta: %s"\n' "$orca_curl_tok" "$orca_hook_metadata" | { printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/claude" \
+        --connect-timeout "${connect_timeout:-0.5}" --max-time "${max_time:-1.5}" \
+        --noproxy "127.0.0.1" \
+        -K "$orca_curl_fd" \
+        -H "Content-Type: application/json" \
+        -H "X-Orca-Agent-Hook-Meta-Encoding: base64" \
+        -H "X-Orca-Agent-Process: ${orca_agent_process:-}" \
+        -H "X-Orca-Tmux-Pane: ${orca_tmux_pane:-}" \
+        -H "X-Orca-Hook-Decision: ${orca_hook_decides:-}" \
+        --data-binary @-; } 3<&0
+    fi
+  }
 else
-  printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/claude" \
+  orca_curl_fd=/dev/fd/3; [ -d /dev/fd ] || orca_curl_fd=/proc/self/fd/3
+  orca_curl_tok="$ORCA_AGENT_HOOK_TOKEN"
+  case "$orca_curl_tok" in (*[!A-Za-z0-9._:/-]*) orca_curl_tok=$(printf '%s' "$orca_curl_tok" | LC_ALL=C tr '\r\n' '  ' | LC_ALL=C sed 's/\\/\\\\/g; s/"/\\"/g') ;; esac
+  orca_curl_launch="${ORCA_AGENT_LAUNCH_TOKEN:-}"
+  case "$orca_curl_launch" in (*[!A-Za-z0-9._:/-]*) orca_curl_launch=$(printf '%s' "$orca_curl_launch" | LC_ALL=C tr '\r\n' '  ' | LC_ALL=C sed 's/\\/\\\\/g; s/"/\\"/g') ;; esac
+  printf 'header = "X-Orca-Agent-Hook-Token: %s"\ndata-urlencode = "launchToken=%s"\n' "$orca_curl_tok" "$orca_curl_launch" | { printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/claude" \
     --connect-timeout "${connect_timeout:-0.5}" --max-time "${max_time:-1.5}" \
     --noproxy "127.0.0.1" \
+    -K "$orca_curl_fd" \
     -H "Content-Type: application/x-www-form-urlencoded" \
-    -H "X-Orca-Agent-Hook-Token: ${ORCA_AGENT_HOOK_TOKEN}" \
     -H "X-Orca-Hook-Decision: ${orca_hook_decides:-}" \
     --data-urlencode "paneKey=${ORCA_PANE_KEY}" \
     --data-urlencode "tabId=${ORCA_TAB_ID}" \
-    --data-urlencode "launchToken=${ORCA_AGENT_LAUNCH_TOKEN}" \
     --data-urlencode "worktreeId=${ORCA_WORKTREE_ID}" \
     --data-urlencode "env=${ORCA_AGENT_HOOK_ENV}" \
     --data-urlencode "version=${ORCA_AGENT_HOOK_VERSION}" \
     --data-urlencode "agentProcess=${orca_agent_process:-}" \
     --data-urlencode "tmuxPane=${orca_tmux_pane:-}" \
-    --data-urlencode "payload@-"
+    --data-urlencode "payload@-"; } 3<&0
 fi >/dev/null 2>&1 || spool_hook_event
   exit 0
 fi
 orca_hook_reply=$(if [ "${ORCA_AGENT_HOOK_TRANSPORT:-}" = "raw-json-v1" ] && command -v base64 >/dev/null 2>&1 && command -v tr >/dev/null 2>&1; then
-  orca_hook_pack_metadata && \
-  printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/claude" \
-    --connect-timeout "${connect_timeout:-0.5}" --max-time "${max_time:-1.5}" \
-    --noproxy "127.0.0.1" \
-    -H "Content-Type: application/json" \
-    -H "X-Orca-Agent-Hook-Token: ${ORCA_AGENT_HOOK_TOKEN}" \
-    -H "X-Orca-Agent-Hook-Meta-Encoding: base64" \
-    -H "X-Orca-Agent-Hook-Meta: ${orca_hook_metadata}" \
-    -H "X-Orca-Agent-Process: ${orca_agent_process:-}" \
-    -H "X-Orca-Tmux-Pane: ${orca_tmux_pane:-}" \
-    -H "X-Orca-Hook-Decision: ${orca_hook_decides:-}" \
-    --data-binary @-
+  orca_hook_pack_metadata && {
+    orca_hook_token_cfg=
+    case "${ORCA_AGENT_HOOK_ENDPOINT:-}" in (*/*)
+      orca_hook_token_cfg_cand="${ORCA_AGENT_HOOK_ENDPOINT%/*}/endpoint.curl"
+      orca_hook_token_cfg_line=
+      [ ! -r "$orca_hook_token_cfg_cand" ] || { IFS= read -r orca_hook_token_cfg_line; } 2>/dev/null < "$orca_hook_token_cfg_cand"
+      [ "$orca_hook_token_cfg_line" != "header = \"X-Orca-Agent-Hook-Token: $ORCA_AGENT_HOOK_TOKEN\"" ] || orca_hook_token_cfg="$orca_hook_token_cfg_cand"
+    ;; esac
+    if [ -n "$orca_hook_token_cfg" ] && [ -n "${orca_hook_meta_curl:-}" ] && [ -r "$orca_hook_meta_curl" ]; then
+      printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/claude" \
+        --connect-timeout "${connect_timeout:-0.5}" --max-time "${max_time:-1.5}" \
+        --noproxy "127.0.0.1" \
+        -K "$orca_hook_token_cfg" \
+        -K "$orca_hook_meta_curl" \
+        -H "Content-Type: application/json" \
+        -H "X-Orca-Agent-Hook-Meta-Encoding: base64" \
+        -H "X-Orca-Agent-Process: ${orca_agent_process:-}" \
+        -H "X-Orca-Tmux-Pane: ${orca_tmux_pane:-}" \
+        -H "X-Orca-Hook-Decision: ${orca_hook_decides:-}" \
+        --data-binary @-
+    else
+      orca_curl_fd=/dev/fd/3; [ -d /dev/fd ] || orca_curl_fd=/proc/self/fd/3
+      orca_curl_tok="$ORCA_AGENT_HOOK_TOKEN"
+      case "$orca_curl_tok" in (*[!A-Za-z0-9._:/-]*) orca_curl_tok=$(printf '%s' "$orca_curl_tok" | LC_ALL=C tr '\r\n' '  ' | LC_ALL=C sed 's/\\/\\\\/g; s/"/\\"/g') ;; esac
+      printf 'header = "X-Orca-Agent-Hook-Token: %s"\nheader = "X-Orca-Agent-Hook-Meta: %s"\n' "$orca_curl_tok" "$orca_hook_metadata" | { printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/claude" \
+        --connect-timeout "${connect_timeout:-0.5}" --max-time "${max_time:-1.5}" \
+        --noproxy "127.0.0.1" \
+        -K "$orca_curl_fd" \
+        -H "Content-Type: application/json" \
+        -H "X-Orca-Agent-Hook-Meta-Encoding: base64" \
+        -H "X-Orca-Agent-Process: ${orca_agent_process:-}" \
+        -H "X-Orca-Tmux-Pane: ${orca_tmux_pane:-}" \
+        -H "X-Orca-Hook-Decision: ${orca_hook_decides:-}" \
+        --data-binary @-; } 3<&0
+    fi
+  }
 else
-  printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/claude" \
+  orca_curl_fd=/dev/fd/3; [ -d /dev/fd ] || orca_curl_fd=/proc/self/fd/3
+  orca_curl_tok="$ORCA_AGENT_HOOK_TOKEN"
+  case "$orca_curl_tok" in (*[!A-Za-z0-9._:/-]*) orca_curl_tok=$(printf '%s' "$orca_curl_tok" | LC_ALL=C tr '\r\n' '  ' | LC_ALL=C sed 's/\\/\\\\/g; s/"/\\"/g') ;; esac
+  orca_curl_launch="${ORCA_AGENT_LAUNCH_TOKEN:-}"
+  case "$orca_curl_launch" in (*[!A-Za-z0-9._:/-]*) orca_curl_launch=$(printf '%s' "$orca_curl_launch" | LC_ALL=C tr '\r\n' '  ' | LC_ALL=C sed 's/\\/\\\\/g; s/"/\\"/g') ;; esac
+  printf 'header = "X-Orca-Agent-Hook-Token: %s"\ndata-urlencode = "launchToken=%s"\n' "$orca_curl_tok" "$orca_curl_launch" | { printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/claude" \
     --connect-timeout "${connect_timeout:-0.5}" --max-time "${max_time:-1.5}" \
     --noproxy "127.0.0.1" \
+    -K "$orca_curl_fd" \
     -H "Content-Type: application/x-www-form-urlencoded" \
-    -H "X-Orca-Agent-Hook-Token: ${ORCA_AGENT_HOOK_TOKEN}" \
     -H "X-Orca-Hook-Decision: ${orca_hook_decides:-}" \
     --data-urlencode "paneKey=${ORCA_PANE_KEY}" \
     --data-urlencode "tabId=${ORCA_TAB_ID}" \
-    --data-urlencode "launchToken=${ORCA_AGENT_LAUNCH_TOKEN}" \
     --data-urlencode "worktreeId=${ORCA_WORKTREE_ID}" \
     --data-urlencode "env=${ORCA_AGENT_HOOK_ENV}" \
     --data-urlencode "version=${ORCA_AGENT_HOOK_VERSION}" \
     --data-urlencode "agentProcess=${orca_agent_process:-}" \
     --data-urlencode "tmuxPane=${orca_tmux_pane:-}" \
-    --data-urlencode "payload@-"
+    --data-urlencode "payload@-"; } 3<&0
 fi 2>/dev/null) || { orca_hook_reply=; spool_hook_event; }
 case "$orca_hook_decides:$orca_hook_reply" in
   claude-pre-tool-use-v1:'{"hookSpecificOutput":{"hookEventName":"PreToolUse"'*'}}') orca_hook_answer=$orca_hook_reply ;;
