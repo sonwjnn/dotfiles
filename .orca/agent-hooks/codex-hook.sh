@@ -7,7 +7,7 @@ orca_tmux_pane=
 case "${TMUX_PANE:-}" in %[0-9]*) [ -z "${TMUX:-}" ] || orca_tmux_pane="$TMUX_PANE ${TMUX%,*,*}" ;; esac
 [ "$orca_tmux_pane" != "${ORCA_INHERITED_TMUX:-}" ] || orca_tmux_pane=
 spool_hook_event() {
-  case "$payload" in *'"PreToolUse"'*|*'"PostToolUse"'*|*'"PostToolUseFailure"'*|*'"hook_event_name":"PostToolBatch"'*|*'"hook_event_name": "PostToolBatch"'*) return 0 ;; esac
+  case "$payload" in *'"PreToolUse"'*|*'"PostToolUse"'*|*'"PostToolUseFailure"'*|*'"hook_event_name":"PostToolBatch"'*|*'"hook_event_name": "PostToolBatch"'*|*'"hook_event_name":"BeforeTool"'*|*'"hook_event_name":"AfterTool"'*) return 0 ;; esac
   [ -n "${ORCA_AGENT_HOOK_ENDPOINT:-}" ] || return 0
   [ -n "${ORCA_PANE_KEY:-}" ] || return 0
   [ -r "$ORCA_AGENT_HOOK_ENDPOINT" ] || return 0
