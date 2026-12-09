@@ -262,6 +262,11 @@ type SubagentDetail = { agentType?: string; description?: string; startedAt: num
 type SubagentRoster = { active: Set<string>; exited?: Set<string>; details?: Map<string, SubagentDetail>; waiting: boolean; ownsPane?: boolean; runGeneration?: number; endedRunGeneration?: number; completionPostedGeneration?: number; parked?: Map<string, Map<string, SubagentDetail>>; onEvent?: (event: unknown, forcedStatus?: string) => void; listener?: (event: unknown) => void; onRunnerExit?: (event: unknown) => void; runnerExitListener?: (event: unknown) => void; runnerExitCheck?: ReturnType<typeof setTimeout> | null; onRunnerExitSettled?: () => void; heldTurnRepostCheck?: ReturnType<typeof setTimeout> | null; lastChildEventAt?: number }
 const HOOK_BODY_BUDGET_BYTES = 500000
 const SUBAGENTS_FIELD_BYTES = Buffer.byteLength(',"subagents":[]')
+const NATIVE_CHAT_ROSTER_MAX_BYTES = 262144
+const NATIVE_CHAT_ROSTER_MAX_ENTRIES = 256
+const NATIVE_CHAT_ENDED_RESERVE_BYTES = 53264
+const NATIVE_CHAT_SUBAGENTS_BUDGET_BYTES = NATIVE_CHAT_ROSTER_MAX_BYTES - 1 - NATIVE_CHAT_ENDED_RESERVE_BYTES
+const NATIVE_CHAT_ENDED_FIELD_BYTES = Buffer.byteLength(',"ended":{}')
 let subagentRoster: SubagentRoster | null = null
 
 function isVisibleSubagent(roster: SubagentRoster, id: string): boolean {
@@ -276,12 +281,19 @@ function subagentPreview(value: string | undefined, maxLength: number): string |
   return preview || undefined
 }
 
-function subagentPayload(byteBudget: number): Record<string, unknown> {
+function isNativeChatSubagentId(id: string): boolean {
+  const trimmed = id.trim()
+  return trimmed.length > 0 && trimmed.length <= 64 && !/[\x00-\x1f\x7f]/.test(trimmed) && !trimmed.startsWith('command:')
+}
+
+function subagentPayload(byteBudget: number, maxEntries = Infinity, idFilter?: (id: string) => boolean): Record<string, unknown> {
   if (!subagentRoster) return {}
   const subagents: Record<string, unknown>[] = []
   let bytes = SUBAGENTS_FIELD_BYTES
   for (const id of subagentRoster.active) {
+    if (subagents.length >= maxEntries) break
     if (!isVisibleSubagent(subagentRoster, id)) continue
+    if (idFilter && !idFilter(id)) continue
     const detail = subagentRoster.details?.get(id)
     const agentType = subagentPreview(detail?.agentType, 40)
     const description = subagentPreview(detail?.description, 160)
@@ -296,6 +308,7 @@ function subagentPayload(byteBudget: number): Record<string, unknown> {
 
 let nativeChatUi: { setStatus?: (key: string, text: string | undefined) => void } | null = null
 const nativeChatEndings = new Map<string, string>()
+let nativeChatLastLive = new Set<string>()
 let nativeChatRosterText = ''
 let nativeChatPublishQueued = false
 function captureNativeChatUi(ctx): void {
@@ -306,10 +319,29 @@ function nativeChatRosterChanged(): void {
   nativeChatPublishQueued = true
   void Promise.resolve().then(() => {
     nativeChatPublishQueued = false
-    const ended = nativeChatEndings.size > 0 ? { ended: Object.fromEntries(nativeChatEndings) } : {}
+    const pendingEndings = new Map(nativeChatEndings)
     nativeChatEndings.clear()
-    const text = JSON.stringify({ subagents: [], ...subagentPayload(Infinity), ...ended })
+    const subagents = (subagentPayload(NATIVE_CHAT_SUBAGENTS_BUDGET_BYTES, NATIVE_CHAT_ROSTER_MAX_ENTRIES, isNativeChatSubagentId).subagents as { id: string }[] | undefined) ?? []
+    const nextLive = new Set(subagents.map((row) => row.id))
+    const baseText = JSON.stringify({ subagents })
+    let bytes = Buffer.byteLength(baseText)
+    const endedEntries: [string, string][] = []
+    const appendEnding = (id: string, status: string): void => {
+      if (endedEntries.length >= NATIVE_CHAT_ROSTER_MAX_ENTRIES || nextLive.has(id) || id !== id.trim() || !isNativeChatSubagentId(id)) return
+      const entryBytes = Buffer.byteLength(JSON.stringify(id) + ':' + JSON.stringify(status)) + (endedEntries.length === 0 ? NATIVE_CHAT_ENDED_FIELD_BYTES : 1)
+      if (bytes + entryBytes > NATIVE_CHAT_ROSTER_MAX_BYTES) return
+      bytes += entryBytes
+      endedEntries.push([id, status])
+    }
+    for (const [id, status] of pendingEndings) {
+      if (nativeChatLastLive.has(id)) appendEnding(id, status)
+    }
+    for (const [id, status] of pendingEndings) {
+      if (!nativeChatLastLive.has(id)) appendEnding(id, status)
+    }
+    const text = endedEntries.length > 0 ? JSON.stringify({ subagents, ended: Object.fromEntries(endedEntries) }) : baseText
     if (text === nativeChatRosterText) return
+    nativeChatLastLive = nextLive
     nativeChatRosterText = text
     try {
       nativeChatUi?.setStatus?.('orca-subagents', text)
