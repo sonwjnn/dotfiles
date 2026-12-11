@@ -284,6 +284,14 @@ run = [
 ]
 
 [[on-window-detected]]
+if.app-id = 'com.pocketpair.palworld.mac'
+run = ['layout floating']
+
+[[on-window-detected]]
+if.app-name-regex-substring = '(?i)^Palworld-Win64-Shipping\.exe$'
+run = ['layout floating']
+
+[[on-window-detected]]
 if.app-id = 'com.Balatro.localthunk'
 run = ['move-node-to-workspace --focus-follows-window 8']
 check-further-callbacks = true
