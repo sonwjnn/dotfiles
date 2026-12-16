@@ -36,20 +36,21 @@ default-root-container-orientation = 'auto'
 key-mapping.preset = 'qwerty'
 
 # Bind workspaces tới monitor cứng theo tên monitor.
-# HDMI or DP (HDMI mini): 1-6 and 11; Built-in Retina Display: 7-8; ARZOPA: 0, 9-10.
+# HDMI hoặc DP: 1-6 và 11, dùng màn Mac khi không có HDMI/DP.
+# Màn Mac: 7-8. ARZOPA: 0, 9-10.
 [workspace-to-monitor-force-assignment]
 0 = "ARZOPA"
-1 = ["HDMI", "^DP$"]
-2 = ["HDMI", "^DP$"]
-3 = ["HDMI", "^DP$"]
-4 = ["HDMI", "^DP$"]
-5 = ["HDMI", "^DP$"]
-6 = ["HDMI", "^DP$"]
+1 = ["HDMI", "^DP$", "built-in"]
+2 = ["HDMI", "^DP$", "built-in"]
+3 = ["HDMI", "^DP$", "built-in"]
+4 = ["HDMI", "^DP$", "built-in"]
+5 = ["HDMI", "^DP$", "built-in"]
+6 = ["HDMI", "^DP$", "built-in"]
 7 = "built-in"
 8 = "built-in"
 9 = "ARZOPA"
 10 = "ARZOPA"
-11 = ["HDMI", "^DP$"]
+11 = ["HDMI", "^DP$", "built-in"]
 
 [gaps]
 #outer.bottom numbers have to match presentation.sh variables. built-in retina display is excluded from presentation mode, so this only works on external monitors.
