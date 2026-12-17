@@ -1,6 +1,8 @@
 {
   "permissions": {
-    "allow": ["Bash"],
+    "allow": [
+      "Bash"
+    ],
     "deny": [
       "Bash(*rm -rf*)",
       "Bash(*sudo *)",

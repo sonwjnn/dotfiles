@@ -19,8 +19,8 @@ spool_hook_event() {
   [ -f "$spool_file" ] || : > "$spool_file"
   spool_size=$(wc -c < "$spool_file" 2>/dev/null || printf 0)
   [ "$spool_size" -lt 5242880 ] || return 0
-  spool_now=$(date +%s 2>/dev/null || printf 0)
-  spool_now=$((spool_now * 1000))
+  spool_now=$(date +%s%3N 2>/dev/null || printf '')
+  case "$spool_now" in ''|*[!0-9]*) spool_now=$(date +%s 2>/dev/null || printf 0); spool_now=$((spool_now * 1000)) ;; esac
   spool_json_escape() { case "$1" in *[!A-Za-z0-9._:/-]*) printf %s "$1" | LC_ALL=C tr '\n' ' ' | LC_ALL=C sed 's/\\/\\\\/g; s/"/\\"/g; s/[[:cntrl:]]/ /g' ;; *) printf %s "$1" ;; esac; }
   case "$payload" in *'
 '*) spool_payload=$(printf %s "$payload" | LC_ALL=C tr '\n' ' ') ;; *) spool_payload=$payload ;; esac

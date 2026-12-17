@@ -483,7 +483,9 @@ function post(hookEventName: string, extra: Record<string, unknown> = {}, final 
   // Model changes must not erase an unacknowledged completion in the latest-only slot.
   const previousCompletion = postQueue.latestPost?.hookEventName === 'agent_end' && !postQueue.latestPost.delivered && postQueue.latestPost.metadata.session_id === metadata.session_id
   const resolvedExtra = { ...extra, ...(!ompRuntime && piUiPromptDepth > 0 ? { ui_prompt_active: true } : {}) }
-  const resolvedEventName = ompRuntime && hookEventName === 'model_select' && previousCompletion ? 'agent_end' : hookEventName
+  // An unacknowledged startup post is the pane's only row source; a model pick must not replace it.
+  const previousStart = postQueue.latestPost?.hookEventName === 'session_start' && !postQueue.latestPost.delivered && postQueue.latestPost.metadata.session_id === metadata.session_id
+  const resolvedEventName = ompRuntime && hookEventName === 'model_select' && (previousCompletion || previousStart) ? postQueue.latestPost.hookEventName : hookEventName
   if (postQueue.pluginToolHooksWanted) {
     if ((postQueue.orderedPosts?.length ?? 0) === 0) cancelPostRetry()
     if (postQueue.pendingPost) {
@@ -811,6 +813,16 @@ function isStatusOwnerAlive(pid: string): boolean {
   }
 }
 
+function ompUnwrittenSessionFields(run: { runGeneration?: number; waiting: boolean }): Record<string, unknown> {
+  // A started run already published this session; dropping it mid-turn would lose its resume link.
+  if ((run.runGeneration ?? 0) > 0 || run.waiting) return {}
+  const file = getPostSessionMetadata(true).session_file
+  try {
+    if (typeof file === 'string' && require('fs').existsSync(file)) return {}
+  } catch {}
+  return { session_id: undefined, session_file: undefined }
+}
+
 // Inherited pane identity permits only the lead process; PID equality retains in-process reloads.
 export default function (pi): void {
   const ownerPid = process.env.ORCA_PI_STATUS_OWNED
@@ -957,20 +969,22 @@ export default function (pi): void {
         }
         updateRuntimeOmpSessionMetadata(ctx)
         updateModelMetadata({ model })
-        post('model_select')
+        post('model_select', ompUnwrittenSessionFields(lifecycleState))
       }
     })
     ompModelSwitchSupported = true
   }
   onStatus('session_start', (event, ctx) => {
     updateSessionMetadata(ctx)
+    updateRuntimeOmpSessionMetadata(ctx)
     piUiPromptDepth = 0
     captureNativeChatUi(ctx)
     syncHeldTurnRepostCheck()
     // Reload replaces registration without ending the turn; preserve status and unread state.
     if (event.reason === 'reload') return
+    if (isOmpRuntime() && (lifecycleState.runGeneration > 0 || lifecycleState.waiting)) return
     clearToolCallInputState()
-    post('session_start')
+    post('session_start', isOmpRuntime() ? ompUnwrittenSessionFields(lifecycleState) : {})
     replyFinishedAt = undefined
     restoreParkedSubagents()
     if (lifecycleState.waiting) post('agent_start')
@@ -1234,7 +1248,7 @@ export default function (pi): void {
     updateRuntimeOmpSessionMetadata(ctx)
     if (!isOmpRuntime()) return
     updateModelMetadata(event)
-    post('model_select')
+    post('model_select', ompUnwrittenSessionFields(lifecycleState))
   })
 
   // message_end finalizes preview text before agent_end, so dashboards see the latest reply sooner.
