@@ -1,4 +1,5 @@
 {
+  "includeCoAuthoredBy": false,
   "permissions": {
     "allow": [
       "Bash"
@@ -11,7 +12,6 @@
       "Bash(*docker system prune*)"
     ]
   },
-  "includeCoAuthoredBy": false,
   "model": "opus",
   "hooks": {
     "SessionStart": [
@@ -245,7 +245,7 @@
   "effortLevel": "high",
   "modelSettings": {
     "claude-opus-5-5": {
-      "effortLevel": "low",
+      "effortLevel": "medium",
       "autoCompactWindow": "auto"
     },
     "claude-fable-5-2": {
