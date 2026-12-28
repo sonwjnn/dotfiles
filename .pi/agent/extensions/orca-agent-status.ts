@@ -32,12 +32,9 @@ const COALESCABLE_ORDERED_EVENTS = new Set(['subagents_update', 'message_end', '
 const CRITICAL_ORDERED_EVENTS = new Set(['agent_end', 'tool_approval_requested', 'tool_approval_resolved', 'plan_review_requested', 'plan_review_resolved', 'ui_prompt_start', 'ui_prompt_end'])
 type HookPost = { hookEventName: string; extra: Record<string, unknown>; metadata: Record<string, unknown>; ompRuntime: boolean; revision: number; attempts: number; delivered: boolean; final?: boolean; fromOrdered?: boolean; bytes?: number }
 type HookPostQueue = { activePost: HookPost | null; pendingPost: HookPost | null; latestPost: HookPost | null; finalPosts: HookPost[]; orderedPosts?: HookPost[]; orderedBytes?: number; pluginToolHooksWanted?: boolean; drain?: () => void; finalRetryTimer: ReturnType<typeof setTimeout> | null; postRevision: number; retryTimer: ReturnType<typeof setTimeout> | null }
+let postQueue: HookPostQueue = { activePost: null, pendingPost: null, latestPost: null, finalPosts: [], orderedPosts: [], orderedBytes: 0, pluginToolHooksWanted: false, finalRetryTimer: null, postRevision: 0, retryTimer: null }
 declare global { var __orcaPiStatusPostQueue: HookPostQueue | undefined }
-const postQueue: HookPostQueue = globalThis.__orcaPiStatusPostQueue ??= { activePost: null, pendingPost: null, latestPost: null, finalPosts: [], orderedPosts: [], orderedBytes: 0, pluginToolHooksWanted: false, finalRetryTimer: null, postRevision: 0, retryTimer: null }
-const adoptedLegacyActivePost = postQueue.activePost !== null && typeof postQueue.drain !== 'function'
-postQueue.orderedPosts ??= []
-postQueue.orderedBytes ??= 0
-postQueue.pluginToolHooksWanted ??= false
+let postQueueInitialized = false
 
 function cancelPostRetry(): void {
   if (postQueue.retryTimer !== null) clearTimeout(postQueue.retryTimer)
@@ -171,7 +168,6 @@ function drainPosts(): void {
       if (next.final) {
         if (next.attempts >= 3) {
           postQueue.finalPosts.shift()
-          console.warn('[orca-pi-status] hook delivery failed after retries:', next.hookEventName)
           return
         }
         postQueue.finalRetryTimer = setTimeout(() => {
@@ -186,10 +182,7 @@ function drainPosts(): void {
       const mustRetryOrdered = next.fromOrdered === true && ((ordered.length === 0 && !postQueue.pendingPost && next.revision === postQueue.postRevision) || CRITICAL_ORDERED_EVENTS.has(next.hookEventName))
       if (!mustRetryOrdered && next.revision !== postQueue.postRevision) return
       if (next.fromOrdered && !mustRetryOrdered) return
-      if (next.attempts >= 3) {
-        console.warn('[orca-pi-status] hook delivery failed after retries:', next.hookEventName)
-        return
-      }
+      if (next.attempts >= 3) return
       const delay = 250 * 2 ** next.attempts++
       cancelPostRetry()
       if (next.fromOrdered) {
@@ -215,20 +208,31 @@ function drainPosts(): void {
       ;(postQueue.drain ?? drainPosts)()
     })
 }
-postQueue.drain = drainPosts
-if (adoptedLegacyActivePost) {
-  let legacyTicks = 0
-  const handoffLegacyDrain = (): void => {
-    if (postQueue.activePost === null) {
-      ;(postQueue.drain ?? drainPosts)()
-      return
+function initPostQueue(): void {
+  if (!postQueueInitialized) {
+    postQueueInitialized = true
+    postQueue = globalThis.__orcaPiStatusPostQueue ??= postQueue
+    const adoptedLegacyActivePost = postQueue.activePost !== null && typeof postQueue.drain !== 'function'
+    postQueue.orderedPosts ??= []
+    postQueue.orderedBytes ??= 0
+    postQueue.pluginToolHooksWanted ??= false
+    postQueue.drain = drainPosts
+    if (adoptedLegacyActivePost) {
+      let legacyTicks = 0
+      const handoffLegacyDrain = (): void => {
+        if (postQueue.activePost === null) {
+          ;(postQueue.drain ?? drainPosts)()
+          return
+        }
+        if (++legacyTicks >= 40) return
+        const t = setTimeout(handoffLegacyDrain, 25)
+        if (typeof t.unref === 'function') t.unref()
+      }
+      const t = setTimeout(handoffLegacyDrain, 25)
+      if (typeof t.unref === 'function') t.unref()
     }
-    if (++legacyTicks >= 40) return
-    const t = setTimeout(handoffLegacyDrain, 25)
-    if (typeof t.unref === 'function') t.unref()
   }
-  const t = setTimeout(handoffLegacyDrain, 25)
-  if (typeof t.unref === 'function') t.unref()
+  resetPostQueue()
 }
 
 let piUiPromptDepth = 0
@@ -258,9 +262,10 @@ function updateModelMetadata(source: unknown): void {
   }
 }
 
-type SubagentDetail = { agentType?: string; description?: string; startedAt: number; workflow?: boolean; parent?: string; registration?: object }
-type SubagentRoster = { active: Set<string>; exited?: Set<string>; details?: Map<string, SubagentDetail>; waiting: boolean; ownsPane?: boolean; runGeneration?: number; endedRunGeneration?: number; completionPostedGeneration?: number; parked?: Map<string, Map<string, SubagentDetail>>; onEvent?: (event: unknown, forcedStatus?: string) => void; listener?: (event: unknown) => void; onRunnerExit?: (event: unknown) => void; runnerExitListener?: (event: unknown) => void; runnerExitCheck?: ReturnType<typeof setTimeout> | null; onRunnerExitSettled?: () => void; heldTurnRepostCheck?: ReturnType<typeof setTimeout> | null; lastChildEventAt?: number }
-const HOOK_BODY_BUDGET_BYTES = 500000
+type SubagentDetail = { agentType?: string; description?: string; startedAt: number; workflow?: boolean; parent?: string; registration?: object; exitDeadline?: number; nativePublished?: boolean }
+type NativeChatWindow = { rows: string[]; ids: Set<string>; sizes: number[]; tail?: string; remaining?: SetIterator<string> }
+type SubagentRoster = { active: Set<string>; shutdownOwner?: SubagentRoster["onEvent"]; detachFallback?: () => void; nativeCandidates?: Set<string>; nativeLive?: Set<string>; nativeWindow?: NativeChatWindow | null; nativePublishedText?: string; nativeDirty?: boolean; exited?: Set<string>; details?: Map<string, SubagentDetail>; waiting: boolean; ownsPane?: boolean; runGeneration?: number; endedRunGeneration?: number; completionPostedGeneration?: number; parked?: Map<string, Map<string, SubagentDetail>>; onEvent?: (event: unknown, forcedStatus?: string) => void; listener?: (event: unknown) => void; onRunnerExit?: (event: unknown) => void; runnerExitListener?: (event: unknown) => void; runnerExitCheck?: ReturnType<typeof setTimeout> | null; onRunnerExitSettled?: () => void; heldTurnRepostCheck?: ReturnType<typeof setTimeout> | null; lastChildEventAt?: number }
+const HOOK_BODY_BUDGET_BYTES = 655360
 const SUBAGENTS_FIELD_BYTES = Buffer.byteLength(',"subagents":[]')
 const NATIVE_CHAT_ROSTER_MAX_BYTES = 262144
 const NATIVE_CHAT_ROSTER_MAX_ENTRIES = 256
@@ -286,14 +291,12 @@ function isNativeChatSubagentId(id: string): boolean {
   return trimmed.length > 0 && trimmed.length <= 64 && !/[\x00-\x1f\x7f]/.test(trimmed) && !trimmed.startsWith('command:')
 }
 
-function subagentPayload(byteBudget: number, maxEntries = Infinity, idFilter?: (id: string) => boolean): Record<string, unknown> {
+function subagentPayload(byteBudget: number): Record<string, unknown> {
   if (!subagentRoster) return {}
   const subagents: Record<string, unknown>[] = []
   let bytes = SUBAGENTS_FIELD_BYTES
   for (const id of subagentRoster.active) {
-    if (subagents.length >= maxEntries) break
     if (!isVisibleSubagent(subagentRoster, id)) continue
-    if (idFilter && !idFilter(id)) continue
     const detail = subagentRoster.details?.get(id)
     const agentType = subagentPreview(detail?.agentType, 40)
     const description = subagentPreview(detail?.description, 160)
@@ -313,6 +316,93 @@ let nativeChatRosterText = ''
 let nativeChatPublishQueued = false
 function captureNativeChatUi(ctx): void {
   if (process.env.ORCA_STRUCTURED_SESSION && !isOmpRuntime()) nativeChatUi = ctx?.ui ?? null
+  if (nativeChatUi && subagentRoster) {
+    nativeChatLastLive = subagentRoster.nativeLive ?? new Set<string>()
+    nativeChatRosterText = subagentRoster.nativePublishedText ?? ''
+    indexNativeCandidates(subagentRoster)
+    if (subagentRoster.nativeDirty || nativeChatEndings.size > 0) nativeChatRosterChanged()
+  }
+}
+function appendNativeWindowRow(roster: SubagentRoster, window: NativeChatWindow, id: string): boolean {
+  if (window.rows.length >= NATIVE_CHAT_ROSTER_MAX_ENTRIES) return false
+  const detail = roster.details?.get(id)
+  const agentType = subagentPreview(detail?.agentType, 40)
+  const description = subagentPreview(detail?.description, 160)
+  const rowJson = JSON.stringify({ id, state: 'working', startedAt: detail?.startedAt ?? 0, ...(agentType ? { agentType } : {}), ...(description ? { description } : {}) })
+  const rowBytes = Buffer.byteLength(rowJson) + (window.rows.length > 0 ? 1 : 0)
+  const bytes = (window.sizes.at(-1) ?? SUBAGENTS_FIELD_BYTES) + rowBytes
+  if (bytes > NATIVE_CHAT_SUBAGENTS_BUDGET_BYTES) return false
+  window.sizes.push(bytes)
+  window.rows.push(rowJson)
+  window.ids.add(id)
+  return true
+}
+function buildNativeWindow(roster: SubagentRoster): NativeChatWindow {
+  const window: NativeChatWindow = roster.nativeWindow ?? { rows: [], ids: new Set<string>(), sizes: [] }
+  if (roster.nativeWindow && !window.remaining) return window
+  for (const id of window.remaining ?? roster.nativeCandidates ?? []) {
+    appendNativeWindowRow(roster, window, id)
+    if (window.rows.length >= NATIVE_CHAT_ROSTER_MAX_ENTRIES) break
+  }
+  window.remaining = undefined
+  return roster.nativeWindow ??= window
+}
+function indexNativeCandidates(roster: SubagentRoster): void {
+  const prev = roster.nativeCandidates
+  const candidates = new Set<string>()
+  const order = prev?.values()
+  let unchanged = !roster.nativeWindow || !!roster.nativeWindow.sizes
+  for (const id of roster.active) {
+    if (!isVisibleSubagent(roster, id) || !isNativeChatSubagentId(id)) continue
+    candidates.add(id)
+    unchanged &&= order?.next().value === id
+  }
+  if (unchanged && prev?.size === candidates.size) return
+  roster.nativeCandidates = candidates
+  roster.nativeWindow = null
+  if (candidates.size || roster.nativeLive?.size) roster.nativeDirty = true
+}
+function addNativeCandidate(roster: SubagentRoster, id: string): void {
+  const candidates = roster.nativeCandidates
+  if (!candidates || candidates.has(id) || !isVisibleSubagent(roster, id) || !isNativeChatSubagentId(id)) return
+  candidates.add(id)
+  const window = roster.nativeWindow
+  if (window) {
+    if (window.remaining) return
+    window.tail = id
+    if (!appendNativeWindowRow(roster, window, id)) return
+  }
+  roster.nativeDirty = true
+  nativeChatRosterChanged()
+}
+function removeNativeCandidate(roster: SubagentRoster, id: string): void {
+  const candidates = roster.nativeCandidates
+  if (!candidates?.has(id)) return
+  const window = roster.nativeWindow
+  if (!window?.ids.has(id)) return void candidates.delete(id)
+  if (window.ids.values().next().value === id) roster.nativeWindow = null
+  else {
+    const ids = [...window.ids]
+    const index = ids.indexOf(id)
+    window.rows.length = window.sizes.length = index
+    window.ids = new Set(ids.slice(0, index))
+    if (window.tail !== id) {
+      window.tail = undefined
+      window.remaining = candidates.values()
+      for (const candidate of window.remaining) if (candidate === id) break
+    }
+  }
+  candidates.delete(id)
+  roster.nativeDirty = true
+  nativeChatRosterChanged()
+}
+function clearNativeCandidates(roster: SubagentRoster): void {
+  const hadVisible = !!roster.nativeCandidates?.size || !!roster.nativeLive?.size
+  roster.nativeCandidates?.clear()
+  roster.nativeWindow = null
+  if (!hadVisible) return
+  roster.nativeDirty = true
+  nativeChatRosterChanged()
 }
 function nativeChatRosterChanged(): void {
   if (!nativeChatUi || nativeChatPublishQueued) return
@@ -321,9 +411,12 @@ function nativeChatRosterChanged(): void {
     nativeChatPublishQueued = false
     const pendingEndings = new Map(nativeChatEndings)
     nativeChatEndings.clear()
-    const subagents = (subagentPayload(NATIVE_CHAT_SUBAGENTS_BUDGET_BYTES, NATIVE_CHAT_ROSTER_MAX_ENTRIES, isNativeChatSubagentId).subagents as { id: string }[] | undefined) ?? []
-    const nextLive = new Set(subagents.map((row) => row.id))
-    const baseText = JSON.stringify({ subagents })
+    if (subagentRoster && !subagentRoster.nativeDirty && pendingEndings.size === 0) return
+    const window = subagentRoster ? buildNativeWindow(subagentRoster) : null
+    const rows = window?.rows ?? []
+    const nextLive = new Set(window?.ids ?? [])
+    if (subagentRoster && rows.length === 0) subagentRoster.nativeWindow = null
+    const baseText = '{"subagents":[' + rows.join(',') + ']}'
     let bytes = Buffer.byteLength(baseText)
     const endedEntries: [string, string][] = []
     const appendEnding = (id: string, status: string): void => {
@@ -339,9 +432,18 @@ function nativeChatRosterChanged(): void {
     for (const [id, status] of pendingEndings) {
       if (!nativeChatLastLive.has(id)) appendEnding(id, status)
     }
-    const text = endedEntries.length > 0 ? JSON.stringify({ subagents, ended: Object.fromEntries(endedEntries) }) : baseText
-    if (text === nativeChatRosterText) return
+    const text = endedEntries.length > 0 ? '{"subagents":[' + rows.join(',') + '],"ended":' + JSON.stringify(Object.fromEntries(endedEntries)) + '}' : baseText
+    if (subagentRoster) subagentRoster.nativeDirty = false
+    if (text === (subagentRoster?.nativePublishedText ?? nativeChatRosterText)) return
     nativeChatLastLive = nextLive
+    if (subagentRoster) {
+      for (const id of nextLive) {
+        const detail = subagentRoster.details?.get(id)
+        if (detail) detail.nativePublished = true
+      }
+      subagentRoster.nativeLive = nextLive
+      subagentRoster.nativePublishedText = text
+    }
     nativeChatRosterText = text
     try {
       nativeChatUi?.setStatus?.('orca-subagents', text)
@@ -470,7 +572,7 @@ function resolveHookPath(ompRuntime: boolean): string {
   return CONFIGURED_HOOK_PATH
 }
 
-function post(hookEventName: string, extra: Record<string, unknown> = {}, final = false): void {
+function enqueueStatusPost(hookEventName: string, extra: Record<string, unknown> = {}, final = false): void {
   const ompRuntime = isOmpRuntime()
   const metadata = getPostSessionMetadata(ompRuntime)
   if (final) {
@@ -529,9 +631,10 @@ async function postOnce(
   ompRuntime: boolean,
   final: boolean
 ): Promise<void> {
-  const coords = resolveHookCoords()
   const paneKey = process.env.ORCA_PANE_KEY
-  if (!coords.port || !coords.token || !paneKey) return
+  if (!paneKey) return
+  const coords = resolveHookCoords()
+  if (!coords.port || !coords.token) return
   const url = `http://127.0.0.1:${coords.port}${resolveHookPath(ompRuntime)}`
   const bodyWith = (subagents: Record<string, unknown>): string => JSON.stringify({
     paneKey,
@@ -825,11 +928,14 @@ function ompUnwrittenSessionFields(run: { runGeneration?: number; waiting: boole
 
 // Inherited pane identity permits only the lead process; PID equality retains in-process reloads.
 export default function (pi): void {
+  const rosterOnly = !process.env.ORCA_PANE_KEY
+  if (rosterOnly && !(process.env.ORCA_STRUCTURED_SESSION && !isOmpRuntime())) return
+  const post: typeof enqueueStatusPost = rosterOnly ? () => {} : enqueueStatusPost
   const ownerPid = process.env.ORCA_PI_STATUS_OWNED
   const selfPid = String(process.pid)
   if (ownerPid && ownerPid !== selfPid && isStatusOwnerAlive(ownerPid)) return
   process.env.ORCA_PI_STATUS_OWNED = selfPid
-  resetPostQueue()
+  if (!rosterOnly) initPostQueue()
   const piEventBus = (pi as { events?: { __orcaPiSubagents?: SubagentRoster; __orcaPiSubagentsHeard?: boolean; __orcaPiRunnerExitsHeard?: boolean; on?: (name: string, handler: (event: unknown) => void) => void } }).events
   const runStateHome: { __orcaPiSubagents?: SubagentRoster } | undefined = isOmpRuntime() ? piEventBus : (globalThis as { __orcaPiSubagents?: SubagentRoster })
   const busRoster = piEventBus?.__orcaPiSubagents
@@ -845,12 +951,15 @@ export default function (pi): void {
   function resetSubagentRoster(): void {
     clearRunnerExitCheck()
     clearHeldTurnRepostCheck()
+    clearNativeCandidates(lifecycleState)
     lifecycleState.active.clear()
     lifecycleState.exited?.clear()
     subagentDetails.clear()
+    inheritedChildren.clear()
     lifecycleState.waiting = false
-    nativeChatRosterChanged()
   }
+  delete lifecycleState.shutdownOwner
+  lifecycleState.detachFallback?.()
   if (ownsPaneRoster && piEventBus?.on && !piEventBus.__orcaPiSubagentsHeard && !busRoster?.listener) {
     piEventBus.__orcaPiSubagentsHeard = true
     piEventBus.on('task:subagent:lifecycle', (event: unknown) => lifecycleState.onEvent?.(event))
@@ -930,6 +1039,7 @@ export default function (pi): void {
       return
     }
     piUiPromptDepth = 0
+    lifecycleState.shutdownOwner = lifecycleState.onEvent
     const reason = (event as { reason?: unknown } | null)?.reason
     const target = (event as { targetSessionFile?: unknown } | null)?.targetSessionFile
     const keepsSession = reason === 'reload' || (reason === 'resume' && typeof target === 'string' && target === sessionMetadata.session_file)
@@ -1285,6 +1395,7 @@ export default function (pi): void {
     lifecycleState.heldTurnRepostCheck = null
   }
   function syncHeldTurnRepostCheck(): void {
+    if (rosterOnly) return
     if (!isHeldByChildren()) {
       clearHeldTurnRepostCheck()
       return
@@ -1298,11 +1409,27 @@ export default function (pi): void {
     }, HELD_TURN_REPOST_INTERVAL_MS)
     if (typeof lifecycleState.heldTurnRepostCheck.unref === 'function') lifecycleState.heldTurnRepostCheck.unref()
   }
+  const inheritedChildren = new Map<string, Set<string>>()
+  function indexInheritedChildren(): void {
+    for (const [id, detail] of subagentDetails) {
+      if (!detail.parent || detail.registration === registration) continue
+      const children = inheritedChildren.get(detail.parent)
+      if (children) children.add(id)
+      else inheritedChildren.set(detail.parent, new Set([id]))
+    }
+  }
+  indexInheritedChildren()
   function forgetSubagent(id: string): void {
+    removeNativeCandidate(lifecycleState, id)
     lifecycleState.active.delete(id)
     lifecycleState.exited?.delete(id)
+    if (!lifecycleState.exited?.size && lifecycleState.runnerExitCheck != null) clearRunnerExitCheck()
+    const parent = subagentDetails.get(id)?.parent
+    if (parent) {
+      const children = inheritedChildren.get(parent)
+      if (children?.delete(id) && !children.size) inheritedChildren.delete(parent)
+    }
     subagentDetails.delete(id)
-    nativeChatRosterChanged()
     syncHeldTurnRepostCheck()
   }
   function postSubagentsUpdate(): void {
@@ -1346,8 +1473,8 @@ export default function (pi): void {
     lifecycleState.lastChildEventAt = Date.now()
     if (status === 'started') {
       lifecycleState.active.add(id)
-      if (!subagentDetails.has(id)) subagentDetails.set(id, { agentType: readLabel(record.agent), description: readLabel(record.description) ?? readLabel(record.workflowKey) ?? (isOmpRuntime() ? id : undefined), startedAt: Date.now(), workflow: record.mode === 'workflow', parent: readLabel(record.parentWorkflowRunId), registration })
-      nativeChatRosterChanged()
+      if (!subagentDetails.has(id)) subagentDetails.set(id, { nativePublished: false, agentType: readLabel(record.agent), description: readLabel(record.description) ?? readLabel(record.workflowKey) ?? (isOmpRuntime() ? id : undefined), startedAt: Date.now(), workflow: record.mode === 'workflow', parent: readLabel(record.parentWorkflowRunId), registration })
+      addNativeCandidate(lifecycleState, id)
       syncHeldTurnRepostCheck()
       if (!isTurnInFlight() && (isOmpRuntime() || lifecycleState.runGeneration === 0 || lifecycleState.completionPostedGeneration === lifecycleState.runGeneration)) {
         lifecycleState.waiting = true
@@ -1358,10 +1485,12 @@ export default function (pi): void {
     }
     if (status !== 'completed' && status !== 'failed' && status !== 'aborted') return
     let wasVisible = isVisibleSubagent(lifecycleState, id)
-    if (nativeChatUi) nativeChatEndings.set(id, status !== 'completed' || record.success !== false ? status : record.state === 'stopped' || record.state === 'paused' ? 'aborted' : 'failed')
+    const detail = subagentDetails.get(id)
+    const outsideWindow = detail?.nativePublished === false && !lifecycleState.nativeLive?.has(id)
+    if ((nativeChatUi || lifecycleState.nativeLive?.has(id)) && !detail?.workflow && !outsideWindow) nativeChatEndings.set(id, status !== 'completed' || record.success !== false ? status : record.state === 'stopped' || record.state === 'paused' ? 'aborted' : 'failed')
+    if (nativeChatEndings.has(id)) nativeChatRosterChanged()
     forgetSubagent(id)
-    for (const [childId, detail] of subagentDetails) {
-      if (detail.parent !== id || detail.registration === registration) continue
+    for (const childId of inheritedChildren.get(id) ?? []) {
       wasVisible ||= isVisibleSubagent(lifecycleState, childId)
       forgetSubagent(childId)
     }
@@ -1369,6 +1498,14 @@ export default function (pi): void {
     if (wasVisible) postSubagentsUpdate()
   }
   lifecycleState.onRunnerExitSettled = (): void => {
+    for (const id of lifecycleState.exited ?? []) {
+      const remaining = (subagentDetails.get(id)?.exitDeadline ?? 0) - Date.now()
+      if (remaining > 0) {
+        scheduleRunnerExitCheck(remaining)
+        return
+      }
+      forgetSubagent(id)
+    }
     if (lifecycleState.waiting) postAgentEndOnce()
   }
   lifecycleState.onRunnerExit = (event: unknown): void => {
@@ -1377,15 +1514,19 @@ export default function (pi): void {
     lifecycleState.lastChildEventAt = Date.now()
     if (!lifecycleState.exited) lifecycleState.exited = new Set<string>()
     const wasVisible = isVisibleSubagent(lifecycleState, runId)
+    removeNativeCandidate(lifecycleState, runId)
     lifecycleState.exited.add(runId)
-    nativeChatRosterChanged()
     if (wasVisible) postSubagentsUpdate()
+    const detail = subagentDetails.get(runId)
+    if (detail) detail.exitDeadline ??= Date.now() + RUNNER_EXIT_GRACE_MS
+    if (lifecycleState.runnerExitCheck == null) scheduleRunnerExitCheck(RUNNER_EXIT_GRACE_MS)
+  }
+  function scheduleRunnerExitCheck(delay: number): void {
     if (!lifecycleState.waiting) return
-    clearRunnerExitCheck()
     lifecycleState.runnerExitCheck = setTimeout(() => {
       lifecycleState.runnerExitCheck = null
       lifecycleState.onRunnerExitSettled?.()
-    }, RUNNER_EXIT_GRACE_MS)
+    }, delay)
     if (typeof lifecycleState.runnerExitCheck.unref === 'function') lifecycleState.runnerExitCheck.unref()
   }
   function isHeldByChildren(): boolean {
@@ -1422,7 +1563,11 @@ export default function (pi): void {
       lifecycleState.active.add(id)
       subagentDetails.set(id, detail)
     }
-    nativeChatRosterChanged()
+    indexInheritedChildren()
+    if (nativeChatUi) {
+      indexNativeCandidates(lifecycleState)
+      if (nativeChatLastLive.size || lifecycleState.nativeCandidates?.size) nativeChatRosterChanged()
+    }
     if (!isHeldByChildren()) return
     lifecycleState.lastChildEventAt = Date.now()
     syncHeldTurnRepostCheck()

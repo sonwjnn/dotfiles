@@ -1,8 +1,8 @@
 os:
   editPreset: 'nvim'
 git:
-  pagers:
-    - pager: 'delta --paging=never --tabs=2 --syntax-theme="Catppuccin Mocha" --dark --navigate --merge-conflict-ours-diff-header-style=syntax --merge-conflict-theirs-diff-header-style=syntax'
+  diffRenderers:
+    - command: 'delta --paging=never --tabs=2 --syntax-theme="Catppuccin Mocha" --dark --navigate --merge-conflict-ours-diff-header-style=syntax --merge-conflict-theirs-diff-header-style=syntax'
       colorArg: always
 gui:
   sidePanelWidth: 0.25

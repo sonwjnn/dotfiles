@@ -14,6 +14,7 @@ payload=$(if [ -x /bin/cat ]; then exec /bin/cat 2>/dev/null; fi; { command -p c
 if [ -z "$payload" ]; then
   exit 0
 fi
+if [ "${CLAUDE_CODE_ENTRYPOINT-}" = "claude-vscode" ]; then exit 0; fi
 orca_hook_tool_event= orca_hook_lc=${LC_ALL+1} orca_hook_lc_all=${LC_ALL-}
 orca_hook_tool_glob='*"tool_name":*' orca_hook_reuses=1; case "${OSTYPE-}" in darwin*) ;; '') [ ! -r /proc/self/stat ] || orca_hook_tool_glob='*' orca_hook_reuses= ;; *) orca_hook_tool_glob='*' orca_hook_reuses= ;; esac
 LC_ALL=C

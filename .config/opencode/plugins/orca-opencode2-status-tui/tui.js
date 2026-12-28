@@ -297,9 +297,10 @@ async function lookupSessionList(client, sessionID, signal) {
 
 async function post(hookEventName, extraProperties) {
   // Refresh endpoint coordinates per post after Orca restarts; per-PTY identity stays in process.env.
-  const coords = resolveHookCoords();
   const paneKey = process.env.ORCA_PANE_KEY;
-  if (!coords.port || !coords.token || !paneKey) return false;
+  if (!paneKey) return false;
+  const coords = resolveHookCoords();
+  if (!coords.port || !coords.token) return false;
   const tmuxMatch = /^(.*),[0-9]+,[0-9]+$/.exec(process.env.TMUX || "");
   const tmuxPane = process.env.TMUX_PANE;
   if (reportingOpenCodeTui && coords.openCodeTui !== "1") return false;
@@ -765,6 +766,71 @@ async function handleLifecycleEvent(client, event, factoryID) {
   }
 }
 
+const MANAGED_XDG_DEFAULT_SUFFIXES = { XDG_DATA_HOME: "/.local/share", XDG_STATE_HOME: "/.local/state" };
+const MANAGED_XDG_VIEW_KEYS = [
+  "HOME",
+  ...Object.keys(MANAGED_XDG_DEFAULT_SUFFIXES),
+  "ORCA_DATA_ACCOUNT_DATA_HOME",
+  "ORCA_DATA_ACCOUNT_STATE_HOME",
+  "ORCA_DATA_ACCOUNT_ORIGINAL_ENV"
+];
+
+function hasManagedDataAccountXdg(environment = process.env) {
+  return Boolean(
+    environment.ORCA_DATA_ACCOUNT_DATA_HOME &&
+    environment.XDG_DATA_HOME === environment.ORCA_DATA_ACCOUNT_DATA_HOME
+  );
+}
+
+// Returns [key, hostValue] for XDG keys still on the managed roots; null means the host left it unset.
+function managedDataAccountHostXdg(environment) {
+  if (!hasManagedDataAccountXdg(environment)) return [];
+  const owned = {
+    XDG_DATA_HOME: environment.ORCA_DATA_ACCOUNT_DATA_HOME,
+    XDG_STATE_HOME: environment.ORCA_DATA_ACCOUNT_STATE_HOME
+  };
+  let original = null;
+  try {
+    original = JSON.parse(environment.ORCA_DATA_ACCOUNT_ORIGINAL_ENV || "null");
+  } catch {}
+  return Object.keys(owned)
+    .filter((key) => owned[key] !== undefined && environment[key] === owned[key])
+    .map((key) => [key, typeof original?.[key] === "string" ? original[key] : null]);
+}
+
+// OpenCode 2 create.before passes the full child env, so a host-unset key can be removed.
+function restoreManagedDataAccountHostXdgInEnv(environment) {
+  for (const [key, value] of managedDataAccountHostXdg(environment)) {
+    if (value === null) delete environment[key];
+    else environment[key] = value;
+  }
+}
+
+// OpenCode 1.x merges this string-only overlay over process.env, and its PTY route writes undefined
+// verbatim, so a host-unset key gets its XDG spec default (none on Windows, which keeps the managed root).
+function applyManagedDataAccountHostXdgShellEnvOverlay(overlay) {
+  // Read only the keys involved: copying all of process.env costs ~0.6 ms per call.
+  const environment = Object.fromEntries(
+    MANAGED_XDG_VIEW_KEYS.map((key) => [key, key in overlay ? overlay[key] : process.env[key]])
+  );
+  const home = process.platform === "win32" ? undefined : environment.HOME;
+  for (const [key, value] of managedDataAccountHostXdg(environment)) {
+    const restored = value ?? (home ? home + MANAGED_XDG_DEFAULT_SUFFIXES[key] : null);
+    if (restored !== null) overlay[key] = restored;
+  }
+}
+
+async function registerManagedDataAccountShellXdgHook(shell) {
+  if (!shell || typeof shell.hook !== "function") return undefined;
+  try {
+    return await shell.hook("create.before", (event) => {
+      if (event && event.env) restoreManagedDataAccountHostXdgInEnv(event.env);
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 
 function normalizeNextLifecycleEvent(event) {
   if (!event || typeof event.type !== "string") return event;
@@ -780,9 +846,15 @@ function normalizeNextLifecycleEvent(event) {
   return event;
 }
 
+const managedShellEnvHook = async (_input, output) => {
+  if (output && output.env) applyManagedDataAccountHostXdgShellEnvOverlay(output.env);
+};
 // OpenCode may call the factory without context; destructuring would crash startup.
 export const OrcaOpenCodeStatusPlugin = async (_ctx) => {
+  const hasPane = Boolean(process.env.ORCA_PANE_KEY);
+  if (!hasPane && !hasManagedDataAccountXdg()) return {};
   if (process.env.ORCA_OPENCODE_AGENT && process.env.ORCA_OPENCODE_AGENT !== 'opencode2') return {};
+  if (!hasPane) return { "shell.env": managedShellEnvHook };
   const client = _ctx?.client;
   const sessionsOutliveDispose = _ctx?.sessionsOutliveDispose === true;
   const factoryID = ++nextFactoryID;
@@ -790,6 +862,7 @@ export const OrcaOpenCodeStatusPlugin = async (_ctx) => {
   let disposed = false;
   const nextTextByMessageID = new Map();
   return {
+  "shell.env": managedShellEnvHook,
   event: async ({ event }) => {
     if (disposed || !event?.type) return;
     const authorityRevision = stateArrivalRevision;
@@ -1011,6 +1084,7 @@ const ORCA_STATUS_AGENT = "opencode2";
 
 async function setupLegacyOpenCodeTui(api) {
   const noop = async () => {};
+  if (!process.env.ORCA_PANE_KEY) return noop;
   if (!/^1\./.test(String(api?.app?.version || "")) || !process.argv.includes("attach")) return noop;
   const session = api.state?.session;
   if (typeof session?.get !== "function" || typeof session.status !== "function" || typeof api.event?.on !== "function") return noop;
@@ -1125,22 +1199,35 @@ async function tuiReportsPaneLifecycle() {
 
 async function setupOpenCode2Status(ctx) {
   const noop = async () => {};
+  const hasPane = Boolean(process.env.ORCA_PANE_KEY);
+  if (!hasPane && !hasManagedDataAccountXdg()) return noop;
+  // Shell tools inherit managed-account XDG; restore host roots even when status reporting is skipped.
+  const shellRegistration = await registerManagedDataAccountShellXdgHook(ctx?.shell);
+  const disposeShell = async () => {
+    try { await shellRegistration?.dispose?.(); } catch {}
+  };
+  if (!hasPane || (process.env.ORCA_OPENCODE_AGENT && process.env.ORCA_OPENCODE_AGENT !== ORCA_STATUS_AGENT)) return disposeShell;
   if (isOpenCode2TuiContext(ctx)) {
     reportingOpenCodeMajor = 2;
-    return setupOpenCode2Tui(ctx);
+    const disposeTui = await setupOpenCode2Tui(ctx);
+    return async () => {
+      try { await disposeTui?.(); } finally { await disposeShell(); }
+    };
   }
   let hooks;
   // OpenCode probes varying setup contexts; avoid startup errors when status reporting is unavailable.
   try {
-    if (!ctx || typeof ctx.session?.hook !== "function" || typeof ctx.event?.subscribe !== "function") return noop;
+    if (!ctx || typeof ctx.session?.hook !== "function" || typeof ctx.event?.subscribe !== "function") {
+      return disposeShell;
+    }
     reportingOpenCodeMajor = 2;
-    if (await tuiReportsPaneLifecycle()) return noop;
+    if (await tuiReportsPaneLifecycle()) return disposeShell;
     const controller = new AbortController();
     // Wrap bare OpenCode 2 session records for shared lineage lookup's data.id contract.
     const client = { session: { get: async (input, options) => { const result = await ctx.session.get(input, options); return result && typeof result.id === "string" ? { data: result } : result; } } };
     // Hot reload disposes plugins while turns continue.
     hooks = await OrcaOpenCodeStatusPlugin({ client, sessionsOutliveDispose: true });
-    if (!hooks || typeof hooks.event !== "function") return noop;
+    if (!hooks || typeof hooks.event !== "function") return disposeShell;
     const promptRegistration = await ctx.session.hook("prompt", async (properties) => {
       await hooks.event({ event: { type: "session.next.prompt.admitted", properties } });
     });
@@ -1171,10 +1258,12 @@ async function setupOpenCode2Status(ctx) {
       } catch {
         // Cleanup failures must not fail plugin unload.
       }
+      await disposeShell();
     };
   } catch {
+    // Keep shell XDG restore even when status reporting setup fails.
     try { await hooks?.dispose?.(); } catch {}
-    return noop;
+    return disposeShell;
   }
 }
 
