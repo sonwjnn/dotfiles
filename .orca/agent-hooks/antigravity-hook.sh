@@ -9,6 +9,7 @@ case "$ORCA_ANTIGRAVITY_EVENT" in
     printf "{}\n"
     ;;
 esac
+[ -n "${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}" ] || exit 0
 payload=$(
   exec 2>/dev/null 3<&0
   orca_cat_bin=/bin/cat

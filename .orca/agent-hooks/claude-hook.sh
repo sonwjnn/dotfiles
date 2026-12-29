@@ -10,11 +10,15 @@ trap orca_hook_finish EXIT
 : "${ORCA_PANE_KEY:=${ORCA_AGENT_PANE:-}}"
 : "${ORCA_AGENT_LAUNCH_TOKEN:=${ORCA_AGENT_LAUNCH:-}}"
 export ORCA_PANE_KEY ORCA_AGENT_LAUNCH_TOKEN
+[ -n "${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}" ] || exit 0
 payload=$(if [ -x /bin/cat ]; then exec /bin/cat 2>/dev/null; fi; { command -p cat 2>/dev/null || cat; })
 if [ -z "$payload" ]; then
   exit 0
 fi
 if [ "${CLAUDE_CODE_ENTRYPOINT-}" = "claude-vscode" ]; then exit 0; fi
+case "${CLAUDE_PLUGIN_ROOT-}" in
+  */orca-status-hooks) ! LC_ALL=C grep -qsE '\.orca.{1,2}agent-hooks.{1,2}claude-hook\.|orca-agent-hook\.exe|[^}]/System32/[^}]*-EncodedCommand JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9' "${CLAUDE_CONFIG_DIR:-${HOME-}/.claude}/settings.json" || exit 0 ;;
+esac
 orca_hook_tool_event= orca_hook_lc=${LC_ALL+1} orca_hook_lc_all=${LC_ALL-}
 orca_hook_tool_glob='*"tool_name":*' orca_hook_reuses=1; case "${OSTYPE-}" in darwin*) ;; '') [ ! -r /proc/self/stat ] || orca_hook_tool_glob='*' orca_hook_reuses= ;; *) orca_hook_tool_glob='*' orca_hook_reuses= ;; esac
 LC_ALL=C
@@ -60,7 +64,7 @@ spool_hook_event() {
 if [ -n "$DEVIN_PROJECT_DIR" ]; then
   exit 0
 fi
-if [ -n "$CLAUDE_JOB_DIR" ]; then
+if [ -n "$CLAUDE_JOB_DIR$CODEBUDDY_JOB_DIR" ] || [ "$CODEBUDDY_SESSION_KIND" = bg ]; then
   exit 0
 fi
 orca_hook_cache_file() {

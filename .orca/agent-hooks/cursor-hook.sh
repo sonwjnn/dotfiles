@@ -4,6 +4,7 @@ if [ -n "$ORCA_CURSOR_HOOK_RESPONSE" ]; then
 else
   printf "{}\n"
 fi
+[ -n "${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}" ] || exit 0
 payload=$({ command -p cat 2>/dev/null || cat; })
 if [ -z "$payload" ]; then
   exit 0

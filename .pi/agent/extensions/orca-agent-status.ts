@@ -28,7 +28,7 @@ function clearToolCallInputState(): void {
 const MAX_ORDERED_POSTS = 64
 const MAX_ORDERED_POST_BYTES = 262144
 const MAX_FINAL_POSTS = 16
-const COALESCABLE_ORDERED_EVENTS = new Set(['subagents_update', 'message_end', 'tool_execution_start'])
+const COALESCABLE_ORDERED_EVENTS = new Set(['subagents_update', 'message_end', 'tool_execution_start', 'composer_draft'])
 const CRITICAL_ORDERED_EVENTS = new Set(['agent_end', 'tool_approval_requested', 'tool_approval_resolved', 'plan_review_requested', 'plan_review_resolved', 'ui_prompt_start', 'ui_prompt_end'])
 type HookPost = { hookEventName: string; extra: Record<string, unknown>; metadata: Record<string, unknown>; ompRuntime: boolean; revision: number; attempts: number; delivered: boolean; final?: boolean; fromOrdered?: boolean; bytes?: number }
 type HookPostQueue = { activePost: HookPost | null; pendingPost: HookPost | null; latestPost: HookPost | null; finalPosts: HookPost[]; orderedPosts?: HookPost[]; orderedBytes?: number; pluginToolHooksWanted?: boolean; drain?: () => void; finalRetryTimer: ReturnType<typeof setTimeout> | null; postRevision: number; retryTimer: ReturnType<typeof setTimeout> | null }
@@ -41,9 +41,9 @@ function cancelPostRetry(): void {
   postQueue.retryTimer = null
 }
 
-// Queued posts build their body later and already include newer state.
+// Queued posts build their body later and already include newer state; Orca reads only the input box from a composer_draft.
 function hasQueuedPost(): boolean {
-  return postQueue.pendingPost !== null || (postQueue.orderedPosts?.length ?? 0) > 0 || postQueue.retryTimer !== null
+  return [postQueue.pendingPost, ...(postQueue.orderedPosts ?? [])].some((post) => post && post.hookEventName !== 'composer_draft') || postQueue.retryTimer !== null
 }
 
 function pushFinalPost(post: HookPost): void {
@@ -101,8 +101,10 @@ function enqueueOrderedPost(entry: HookPost): void {
 }
 
 function disablePluginToolHooks(): void {
-  postQueue.pluginToolHooksWanted = false
   clearToolCallInputState()
+  // Already off: the ordered queue holds only prompts waiting for their turn.
+  if (!postQueue.pluginToolHooksWanted) return
+  postQueue.pluginToolHooksWanted = false
   const ordered = postQueue.orderedPosts ?? []
   if (ordered.length === 0) return
   const last = ordered[ordered.length - 1]
@@ -237,6 +239,63 @@ function initPostQueue(): void {
 
 let piUiPromptDepth = 0
 let piTurnInFlight = false
+type ComposerDraftState = { acked: boolean | undefined; retries: number }
+declare global { var __orcaPiComposerDraft: ComposerDraftState | undefined }
+const composerDraftState: ComposerDraftState = globalThis.__orcaPiComposerDraft ??= { acked: undefined, retries: 0 }
+let composerDraftUi: { getEditorText?: () => unknown } | null = null
+let stopComposerDraftInput: (() => void) | null = null
+let composerDraftCheck: ReturnType<typeof setTimeout> | null = null
+
+function readComposerDraft(): boolean | undefined {
+  try {
+    const text = composerDraftUi?.getEditorText?.()
+    return typeof text === 'string' ? text.trim() !== '' : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function scheduleComposerDraftCheck(delayMs = 0): void {
+  if (composerDraftCheck !== null) return
+  composerDraftCheck = setTimeout(() => {
+    composerDraftCheck = null
+    const next = readComposerDraft()
+    if (next === undefined || next === composerDraftState.acked) return
+    if (!hasQueuedPost()) enqueueStatusPost('composer_draft')
+  }, delayMs)
+  if (typeof composerDraftCheck.unref === 'function') composerDraftCheck.unref()
+}
+
+function beginComposerDraftSend(ompRuntime: boolean): boolean | undefined {
+  return ompRuntime ? undefined : readComposerDraft()
+}
+
+function endComposerDraftSend(sent: boolean | undefined, delivered: boolean): void {
+  if (sent === undefined) return
+  if (delivered) {
+    composerDraftState.acked = sent
+    composerDraftState.retries = 0
+    scheduleComposerDraftCheck()
+    return
+  }
+  if (sent === composerDraftState.acked || composerDraftState.retries >= 3) return
+  scheduleComposerDraftCheck(250 * 2 ** composerDraftState.retries++)
+}
+
+function watchComposerDraft(ctx): void {
+  if (process.env.ORCA_STRUCTURED_SESSION || isOmpRuntime()) return
+  const ui = ctx?.ui
+  if (!ui || ui === composerDraftUi || typeof ui.onTerminalInput !== 'function' || typeof ui.getEditorText !== 'function') return
+  stopComposerDraftInput?.()
+  composerDraftUi = ui
+  stopComposerDraftInput = ui.onTerminalInput(() => {
+    composerDraftState.retries = 0
+    scheduleComposerDraftCheck()
+    return undefined
+  })
+  scheduleComposerDraftCheck()
+}
+
 let modelMetadata: Record<string, unknown> = {}
 let ompModelSwitchSupported = false
 let modelSessionId: unknown = undefined
@@ -605,11 +664,13 @@ function enqueueStatusPost(hookEventName: string, extra: Record<string, unknown>
       fromOrdered: true,
     }
     enqueueOrderedPost(entry)
-    postQueue.latestPost = entry
+    if (hookEventName !== 'composer_draft') postQueue.latestPost = entry
     drainPosts()
     return
   }
   cancelPostRetry()
+  // Only this post carries the prompt; send it ahead of the post that takes its slot.
+  if (postQueue.pendingPost?.hookEventName === 'before_agent_start') enqueueOrderedPost({ ...postQueue.pendingPost, fromOrdered: true })
   postQueue.pendingPost = {
     revision: ++postQueue.postRevision,
     attempts: 0,
@@ -620,8 +681,42 @@ function enqueueStatusPost(hookEventName: string, extra: Record<string, unknown>
     metadata,
     ompRuntime,
   }
-  postQueue.latestPost = postQueue.pendingPost
+  // Typing must not erase a completion that Orca has not received.
+  if (hookEventName !== 'composer_draft') postQueue.latestPost = postQueue.pendingPost
   drainPosts()
+}
+
+import { connect as connectToOrca } from "node:net";
+
+function postToOrca(url, { headers, body, signal }) {
+  return new Promise((resolve, reject) => {
+    const { host, hostname, port, pathname } = new URL(url);
+    const socket = connectToOrca(Number(port), hostname);
+    const fail = (error) => {
+      socket.destroy();
+      reject(error);
+    };
+    signal?.addEventListener("abort", () => fail(signal.reason), { once: true });
+    socket.on("error", fail);
+    socket.on("close", () => reject(new Error("Orca closed the connection")));
+    let head = "";
+    socket.on("data", (chunk) => {
+      head += chunk.toString("latin1");
+      const end = head.indexOf("\r\n\r\n");
+      if (end === -1) return;
+      const [statusLine, ...lines] = head.slice(0, end).split("\r\n");
+      const status = Number(statusLine.split(" ")[1]);
+      const responseHeaders = new Map(lines.map((line) => {
+        const colon = line.indexOf(":");
+        return [line.slice(0, colon).toLowerCase(), line.slice(colon + 1).trim()];
+      }));
+      resolve({ ok: status >= 200 && status < 300, status, headers: responseHeaders });
+      socket.destroy();
+    });
+    const requestHeaders = { ...headers, Host: host, "Content-Length": Buffer.byteLength(body), Connection: "close" };
+    const headerLines = Object.entries(requestHeaders).map(([name, value]) => `${name}: ${value}\r\n`);
+    socket.write(`POST ${pathname} HTTP/1.1\r\n${headerLines.join("")}\r\n${body}`);
+  });
 }
 
 async function postOnce(
@@ -636,6 +731,8 @@ async function postOnce(
   const coords = resolveHookCoords()
   if (!coords.port || !coords.token) return
   const url = `http://127.0.0.1:${coords.port}${resolveHookPath(ompRuntime)}`
+  const composerDraftSent = beginComposerDraftSend(ompRuntime)
+  let composerDraftDelivered = false
   const bodyWith = (subagents: Record<string, unknown>): string => JSON.stringify({
     paneKey,
     launchToken: process.env.ORCA_AGENT_LAUNCH_TOKEN || '',
@@ -643,7 +740,7 @@ async function postOnce(
     worktreeId: process.env.ORCA_WORKTREE_ID || '',
     env: coords.env,
     version: coords.version,
-    payload: { hook_event_name: hookEventName, ...(ompRuntime ? metadata : getPersistedSessionMetadata(metadata)), ...subagents, ...extra },
+    payload: { hook_event_name: hookEventName, ...(ompRuntime ? metadata : getPersistedSessionMetadata(metadata)), ...subagents, ...(composerDraftSent !== undefined ? { composer_draft: composerDraftSent } : {}), ...extra },
   })
   const bareBody = bodyWith({})
   const body = final ? bareBody : bodyWith(subagentPayload(HOOK_BODY_BUDGET_BYTES - Buffer.byteLength(bareBody)))
@@ -658,8 +755,7 @@ async function postOnce(
   })
   try {
     const response = await Promise.race([
-      fetch(url, {
-        method: 'POST',
+      postToOrca(url, {
         headers: {
           'Content-Type': 'application/json',
           'X-Orca-Agent-Hook-Token': coords.token,
@@ -670,6 +766,7 @@ async function postOnce(
       timeoutPromise,
     ])
     if (!response.ok) throw new Error('Orca hook HTTP ' + response.status)
+    composerDraftDelivered = true
     const wantedHeader = response.headers?.get?.('x-orca-tool-hooks')
     if (wantedHeader === '1') postQueue.pluginToolHooksWanted = true
     else if (wantedHeader === '0') disablePluginToolHooks()
@@ -678,8 +775,10 @@ async function postOnce(
     if (!isWslRuntime()) throw error
     await postViaWindowsCurl(body, ompRuntime)
     disablePluginToolHooks()
+    composerDraftDelivered = true
   } finally {
     if (timeout) clearTimeout(timeout)
+    endComposerDraftSend(composerDraftSent, composerDraftDelivered)
   }
 }
 
@@ -986,7 +1085,8 @@ export default function (pi): void {
     const current = sessionProvenance(ctx)
     if (!current) return true
     // Child transcripts cannot become the pane resume root, even when their callbacks arrive first.
-    if (omp && current.parent) return false
+    // A forked lead names a parent too, so only OMP naming it the main agent lets it through.
+    if (omp && current.parent && ctx?.agent?.kind !== "main") return false
     // Keep ownership through module reload and shutdown while child sessions drain.
     const key = Symbol.for('orca.omp.status-session-owners')
     let owners = Reflect.get(globalThis, key)
@@ -1088,6 +1188,7 @@ export default function (pi): void {
     updateSessionMetadata(ctx)
     updateRuntimeOmpSessionMetadata(ctx)
     piUiPromptDepth = 0
+    watchComposerDraft(ctx)
     captureNativeChatUi(ctx)
     syncHeldTurnRepostCheck()
     // Reload replaces registration without ending the turn; preserve status and unread state.
@@ -1095,7 +1196,7 @@ export default function (pi): void {
     if (isOmpRuntime() && (lifecycleState.runGeneration > 0 || lifecycleState.waiting)) return
     clearToolCallInputState()
     post('session_start', isOmpRuntime() ? ompUnwrittenSessionFields(lifecycleState) : {})
-    replyFinishedAt = undefined
+    clearReplyFinish()
     restoreParkedSubagents()
     if (lifecycleState.waiting) post('agent_start')
   })
@@ -1112,7 +1213,7 @@ export default function (pi): void {
     lifecycleState.runGeneration += 1
     piUiPromptDepth = 0
     piTurnInFlight = true
-    replyFinishedAt = undefined
+    clearReplyFinish()
     post('agent_start')
   })
 
@@ -1299,9 +1400,48 @@ export default function (pi): void {
     post('plan_review_resolved', { is_idle: isIdle })
   })
 
-  onStatus('ui_prompt_start', () => {
+  let slashCommandSubmitted = false
+  let stopPiInputWatch = null
+  function hasSlashDraft(ctx) {
+    try {
+      return ctx.ui.getEditorText().trimStart().startsWith('/')
+    } catch {
+      return false
+    }
+  }
+  function stopPiTerminalInputWatch() {
+    try {
+      stopPiInputWatch?.()
+    } catch {}
+    stopPiInputWatch = null
+  }
+  onStatus('session_start', (_event, ctx) => {
+    stopPiTerminalInputWatch()
+    slashCommandSubmitted = false
+    try {
+      if (typeof ctx?.ui?.onTerminalInput !== 'function') return
+      // Pi calls this before the editor handles the key, so Enter still sees the command.
+      stopPiInputWatch = ctx.ui.onTerminalInput((data) => {
+        slashCommandSubmitted = data === '\r' && hasSlashDraft(ctx)
+      })
+    } catch {}
+  })
+  onStatus('session_shutdown', () => stopPiTerminalInputWatch())
+  for (const name of ['input', 'agent_start', 'turn_start', 'message_start', 'tool_execution_start', 'tool_execution_end']) {
+    onStatus(name, () => {
+      slashCommandSubmitted = false
+    })
+  }
+  function takePersonOpenedPiPrompt(event, ctx) {
+    // One command explains one prompt; the next can be a question from the running tool.
+    const openedByCommand = slashCommandSubmitted
+    slashCommandSubmitted = false
+    return openedByCommand && event?.kind === 'custom' && !hasSlashDraft(ctx)
+  }
+
+  onStatus('ui_prompt_start', (event, ctx) => {
     // Idle utility dialogs are not agent work; do not create a completion boundary for them.
-    if (isOmpRuntime() || !piTurnInFlight) return
+    if (isOmpRuntime() || !piTurnInFlight || takePersonOpenedPiPrompt(event, ctx)) return
     piUiPromptDepth++
     if (piUiPromptDepth > 1) return
     post('ui_prompt_start')
@@ -1326,13 +1466,20 @@ export default function (pi): void {
   // Why: set only from a finished reply until its settle post, so a later /compact names no old turn.
   let replyFinishedAt: number | undefined
   let replyAborted = false
+  let replyFailed = false
+
+  function clearReplyFinish(): void {
+    replyFinishedAt = undefined
+    replyAborted = false
+    replyFailed = false
+  }
 
   function takeCompletedReplyFields(): Record<string, unknown> {
     const fields = replyAborted
       ? { interrupted: true }
+      : replyFailed ? { turn_failed: true }
       : replyFinishedAt === undefined ? {} : { turn_completed_at: replyFinishedAt }
-    replyFinishedAt = undefined
-    replyAborted = false
+    clearReplyFinish()
     return fields
   }
 
@@ -1345,7 +1492,12 @@ export default function (pi): void {
     const finished = reply?.stopReason === 'stop' || reply?.stopReason === 'length'
     replyFinishedAt = finished && !isOmpRuntime() ? Date.now() : undefined
     replyAborted = reply?.stopReason === 'aborted' || (reply?.stopReason === 'error' && /aborted/i.test(String(reply?.errorMessage ?? '')))
+    replyFailed = reply?.stopReason === 'error'
   }
+
+  onStatus('agent_settled', (event) => {
+    if (event?.aborted === true && replyFailed) replyAborted = true
+  })
 
   onStatus('session_before_compact', (event, ctx) => {
     if (replyFinishedAt === undefined || isHeldByChildren()) return

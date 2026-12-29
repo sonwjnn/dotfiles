@@ -295,6 +295,39 @@ async function lookupSessionList(client, sessionID, signal) {
   return client.session.list({ signal });
 }
 
+import { connect as connectToOrca } from "node:net";
+
+function postToOrca(url, { headers, body, signal }) {
+  return new Promise((resolve, reject) => {
+    const { host, hostname, port, pathname } = new URL(url);
+    const socket = connectToOrca(Number(port), hostname);
+    const fail = (error) => {
+      socket.destroy();
+      reject(error);
+    };
+    signal?.addEventListener("abort", () => fail(signal.reason), { once: true });
+    socket.on("error", fail);
+    socket.on("close", () => reject(new Error("Orca closed the connection")));
+    let head = "";
+    socket.on("data", (chunk) => {
+      head += chunk.toString("latin1");
+      const end = head.indexOf("\r\n\r\n");
+      if (end === -1) return;
+      const [statusLine, ...lines] = head.slice(0, end).split("\r\n");
+      const status = Number(statusLine.split(" ")[1]);
+      const responseHeaders = new Map(lines.map((line) => {
+        const colon = line.indexOf(":");
+        return [line.slice(0, colon).toLowerCase(), line.slice(colon + 1).trim()];
+      }));
+      resolve({ ok: status >= 200 && status < 300, status, headers: responseHeaders });
+      socket.destroy();
+    });
+    const requestHeaders = { ...headers, Host: host, "Content-Length": Buffer.byteLength(body), Connection: "close" };
+    const headerLines = Object.entries(requestHeaders).map(([name, value]) => `${name}: ${value}\r\n`);
+    socket.write(`POST ${pathname} HTTP/1.1\r\n${headerLines.join("")}\r\n${body}`);
+  });
+}
+
 async function post(hookEventName, extraProperties) {
   // Refresh endpoint coordinates per post after Orca restarts; per-PTY identity stays in process.env.
   const paneKey = process.env.ORCA_PANE_KEY;
@@ -322,8 +355,7 @@ async function post(hookEventName, extraProperties) {
   const timeout = setTimeout(() => controller.abort(), HOOK_POST_TIMEOUT_MS);
   if (timeout.unref) timeout.unref();
   try {
-    const response = await fetch(url, {
-      method: "POST",
+    const response = await postToOrca(url, {
       headers: {
         "Content-Type": "application/json",
         "X-Orca-Agent-Hook-Token": coords.token,
@@ -1079,22 +1111,45 @@ export const OrcaOpenCodeStatusPlugin = async (_ctx) => {
   },
   };
 };
-const ORCA_TUI_PLUGIN_ENTRY = new URL("./orca-opencode-status-tui/tui.js", import.meta.url);
+const ORCA_TUI_PLUGIN_ENTRY = new URL(new URL(import.meta.url).pathname.endsWith("/server.js") ? "./tui.js" : "./orca-opencode-status-tui/tui.js", import.meta.url);
 const ORCA_STATUS_AGENT = "opencode";
+
+// Orca puts server.js here only where OpenCode 1.x would wait for npm; 1.x skips it, so this copy reports.
+function replacesServerPlugin(existsSync) {
+  const file = "orca-" + ORCA_STATUS_AGENT + "-status.js";
+  const overlay = process.env.OPENCODE_CONFIG_DIR;
+  return existsSync(new URL("./server.js", import.meta.url)) && !existsSync(new URL("../" + file, import.meta.url)) && !(overlay && existsSync(overlay + "/plugins/" + file));
+}
 
 async function setupLegacyOpenCodeTui(api) {
   const noop = async () => {};
   if (!process.env.ORCA_PANE_KEY) return noop;
-  if (!/^1\./.test(String(api?.app?.version || "")) || !process.argv.includes("attach")) return noop;
+  if (!/^1\./.test(String(api?.app?.version || ""))) return noop;
   const session = api.state?.session;
-  if (typeof session?.get !== "function" || typeof session.status !== "function" || typeof api.event?.on !== "function") return noop;
+  if (typeof session?.status !== "function" || typeof api.event?.on !== "function") return noop;
   reportingOpenCodeTui = true;
+  // OpenCode before 1.14.49 has no session.get here; learn parents from events, and ask the server once per unseen session.
+  const hasSessionGet = typeof session.get === "function";
+  const learned = new Map();
+  const getSession = (id) => {
+    if (hasSessionGet) return session.get(id);
+    if (!learned.has(id)) {
+      learned.set(id, undefined);
+      void resolveRootSessionID(api.client, id).then((rootID) => {
+        if (rootID && !learned.get(id)) learned.set(id, rootID === id ? { id } : { id, parentID: rootID });
+      });
+    }
+    return learned.get(id);
+  };
   const root = (id) => {
     const visited = [];
     let current = id;
     while (visited.length < MAX_SESSION_ANCESTRY_DEPTH && !visited.includes(current)) {
       visited.push(current);
-      const parent = session.get(current)?.parentID;
+      const info = getSession(current);
+      // A child session must not pass for a root while its parent is unknown.
+      if (!info && !hasSessionGet) return undefined;
+      const parent = info?.parentID;
       if (!parent) {
         for (const member of visited) rememberSessionRoot(member, current);
         return current;
@@ -1103,17 +1158,17 @@ async function setupLegacyOpenCodeTui(api) {
     }
     return undefined;
   };
-  const eventTypes = ["session.created", "session.deleted", "session.status", "session.idle", "session.error", "message.updated", "message.part.updated", "permission.asked", "permission.replied", "question.asked", "question.replied", "question.rejected", "server.connected"];
+  const eventTypes = ["session.created", ...(hasSessionGet ? [] : ["session.updated"]), "session.deleted", "session.status", "session.idle", "session.error", "message.updated", "message.part.updated", "permission.asked", "permission.replied", "question.asked", "question.replied", "question.rejected", "server.connected"];
   const ctx = {
     app: api.app,
     legacyOpenCodeTui: true,
     ui: { router: { current: () => {
       const route = api.route.current;
-      return route?.name === "session" ? { type: "session", sessionID: route.params?.sessionID } : { type: "home" };
+      return route?.name === "session" && root(route.params?.sessionID) ? { type: "session", sessionID: route.params?.sessionID } : { type: "home" };
     } } },
     data: {
       session: {
-        get: (id) => session.get(id),
+        get: getSession,
         root,
         family: (id) => [...rootSessionById.keys()].filter((member) => member !== id && root(member) === id),
         status: (id) => {
@@ -1127,7 +1182,9 @@ async function setupLegacyOpenCodeTui(api) {
         const unsubscribers = eventTypes.map((type) => api.event.on(type, (input) => {
           const event = input?.details || input;
           const properties = event?.properties || {};
-          const infoSessionID = type === "session.created" || type === "session.deleted" ? properties.info?.id : properties.info?.sessionID;
+          const sessionInfo = type.startsWith("session.") ? properties.info : undefined;
+          if (sessionInfo?.id && !hasSessionGet) learned.set(sessionInfo.id, sessionInfo);
+          const infoSessionID = sessionInfo?.id || properties.info?.sessionID;
           const sessionID = properties.sessionID || infoSessionID || properties.part?.sessionID;
           if (sessionID) root(sessionID);
           if (type === "message.updated") rememberMessageRole(properties.info?.id, properties.info?.role);
@@ -1137,8 +1194,32 @@ async function setupLegacyOpenCodeTui(api) {
       },
     },
   };
-  const dispose = await setupOpenCode2Tui(ctx);
+  const isAttached = process.argv.includes("attach");
+  const { existsSync } = await import("node:fs");
+  let disposed = false;
+  let stopReporting;
+  let update = Promise.resolve();
+  const updateReporter = () => {
+    update = update.then(async () => {
+      const reports = !disposed && (isAttached || replacesServerPlugin(existsSync));
+      if (reports === Boolean(stopReporting)) return;
+      const stop = stopReporting;
+      stopReporting = reports ? await setupOpenCode2Tui(ctx) : undefined;
+      await stop?.();
+    });
+    return update;
+  };
+  // OpenCode reloads server plugins after disposing an instance, so the file's current place decides again.
+  const unsubscribe = isAttached ? undefined : api.event.on("server.instance.disposed", (event) => {
+    if (event?.properties?.directory === api.state.path?.directory) void updateReporter();
+  });
+  const dispose = () => {
+    disposed = true;
+    unsubscribe?.();
+    return updateReporter();
+  };
   api.lifecycle?.onDispose?.(dispose);
+  await updateReporter();
   return dispose;
 }
 

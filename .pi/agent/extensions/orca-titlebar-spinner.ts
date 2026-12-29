@@ -259,8 +259,47 @@ export default function (pi) {
     if (typeof pendingAgentEndCheck.unref === 'function') pendingAgentEndCheck.unref()
   })
 
-  on('ui_prompt_start', async (_event, ctx) => {
-    if (isOmpRuntime() || !ownsMarker) return
+  let slashCommandSubmitted = false
+  let stopPiInputWatch = null
+  function hasSlashDraft(ctx) {
+    try {
+      return ctx.ui.getEditorText().trimStart().startsWith('/')
+    } catch {
+      return false
+    }
+  }
+  function stopPiTerminalInputWatch() {
+    try {
+      stopPiInputWatch?.()
+    } catch {}
+    stopPiInputWatch = null
+  }
+  on('session_start', (_event, ctx) => {
+    stopPiTerminalInputWatch()
+    slashCommandSubmitted = false
+    try {
+      if (typeof ctx?.ui?.onTerminalInput !== 'function') return
+      // Pi calls this before the editor handles the key, so Enter still sees the command.
+      stopPiInputWatch = ctx.ui.onTerminalInput((data) => {
+        slashCommandSubmitted = data === '\r' && hasSlashDraft(ctx)
+      })
+    } catch {}
+  })
+  on('session_shutdown', () => stopPiTerminalInputWatch())
+  for (const name of ['input', 'agent_start', 'turn_start', 'message_start', 'tool_execution_start', 'tool_execution_end']) {
+    on(name, () => {
+      slashCommandSubmitted = false
+    })
+  }
+  function takePersonOpenedPiPrompt(event, ctx) {
+    // One command explains one prompt; the next can be a question from the running tool.
+    const openedByCommand = slashCommandSubmitted
+    slashCommandSubmitted = false
+    return openedByCommand && event?.kind === 'custom' && !hasSlashDraft(ctx)
+  }
+
+  on('ui_prompt_start', async (event, ctx) => {
+    if (isOmpRuntime() || !ownsMarker || takePersonOpenedPiPrompt(event, ctx)) return
     promptDepth++
     // Retry every open; an outer dialog's invalid context cannot suppress the whole stack.
     if (markerPainted) return

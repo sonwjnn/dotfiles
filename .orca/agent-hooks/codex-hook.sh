@@ -29,9 +29,10 @@ spool_hook_event() {
   { printf '\n{"paneKey":"%s","tabId":"%s","worktreeId":"%s","env":"%s","version":"%s","launchToken":"%s","source":"%s","receivedAt":%s,"agentProcess":"%s","tmuxPane":"%s","payload":%s}\n' "$(spool_json_escape "${ORCA_PANE_KEY:-}")" "$(spool_json_escape "${ORCA_TAB_ID:-}")" "$(spool_json_escape "${ORCA_WORKTREE_ID:-}")" "$(spool_json_escape "${ORCA_AGENT_HOOK_ENV:-}")" "$(spool_json_escape "${ORCA_AGENT_HOOK_VERSION:-}")" "$(spool_json_escape "${ORCA_AGENT_LAUNCH_TOKEN:-}")" "$(spool_json_escape "codex")" "$spool_now" "$(spool_json_escape "${orca_agent_process:-}")" "$(spool_json_escape "${orca_tmux_pane:-}")" "$spool_payload"; } >> "$spool_file" 2>/dev/null || :
   chmod 600 "$spool_file" 2>/dev/null || :
 }
-if [ -n "$CLAUDE_JOB_DIR" ]; then
+if [ -n "$CLAUDE_JOB_DIR$CODEBUDDY_JOB_DIR" ] || [ "$CODEBUDDY_SESSION_KIND" = bg ]; then
   exit 0
 fi
+[ -z "$CODEX_THREAD_ID" ] || exit 0
 orca_hook_cache_file() {
   orca_hook_cache_path=
   [ -r "${ORCA_AGENT_HOOK_ENDPOINT:-}" ] || return 1

@@ -1,4 +1,5 @@
 #!/bin/sh
+[ -n "${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}" ] || exit 0
 orca_hook_json_stdin_py='import codecs, json, os, select
 text = ""
 try:
