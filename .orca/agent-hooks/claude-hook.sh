@@ -7,6 +7,11 @@ orca_hook_finish() {
   if [ -n "$orca_hook_answer" ]; then printf '%s\n' "$orca_hook_answer"; else printf '{}\n'; fi
 }
 trap orca_hook_finish EXIT
+orca_hook_print_first() {
+  orca_hook_printed=1
+  case "$payload" in *'"tool_name":'*) ;; *'"hook_event_name":"UserPromptSubmit"'*) case "${GROK_HOOK_EVENT-}${CURSOR_PROJECT_DIR-}${DEVIN_PROJECT_DIR-}$payload" in '{'*'"prompt_id":"'*) printf '{"async":true}\n'; return 0 ;; esac ;; esac
+  printf '{}\n'
+}
 : "${ORCA_PANE_KEY:=${ORCA_AGENT_PANE:-}}"
 : "${ORCA_AGENT_LAUNCH_TOKEN:=${ORCA_AGENT_LAUNCH:-}}"
 export ORCA_PANE_KEY ORCA_AGENT_LAUNCH_TOKEN
@@ -27,9 +32,9 @@ case "$payload" in
     case "$payload" in
       *'"hook_event_name":"PreToolUse"'*|*'"hook_event_name": "PreToolUse"'*) orca_hook_decides=claude-pre-tool-use-v1; max_time=8 ;;
       *'"hook_event_name":"PermissionRequest"'*|*'"hook_event_name": "PermissionRequest"'*) if [ -n "${ORCA_HOOK_ASYNC:-}" ]; then printf '{}\n'; orca_hook_printed=1; else orca_hook_decides=claude-permission-request-v1; max_time=126; fi ;;
-      *) printf '{}\n'; orca_hook_printed=1 ;;
+      *) orca_hook_print_first ;;
     esac ;;
-  *) printf '{}\n'; orca_hook_printed=1 ;;
+  *) orca_hook_print_first ;;
 esac
 if [ -n "$orca_hook_lc" ]; then LC_ALL=$orca_hook_lc_all; else unset LC_ALL; fi
 if [ -n "$GROK_HOOK_EVENT" ]; then
@@ -131,8 +136,13 @@ orca_agent_stat_fields() { orca_agent_ppid=${2-}; orca_agent_start=${20-}; }
             orca_agent_stat_fields ${orca_agent_stat##*) }
           fi ;; esac ;; esac ;; esac
     IFS= read -r orca_agent_boot 2>/dev/null < /proc/sys/kernel/random/boot_id
+    orca_agent_ns= orca_agent_kthreadd= orca_agent_self=
+    IFS= read -r orca_agent_kthreadd 2>/dev/null < /proc/2/comm
+    IFS=" " read -r orca_agent_self orca_agent_line 2>/dev/null < /proc/self/stat
+    [ "$orca_agent_kthreadd $orca_agent_self" = "kthreadd $$" ] || orca_agent_ns=$(readlink /proc/self/ns/pid 2>/dev/null)
+    case "$orca_agent_ns" in "pid:["*"]") orca_agent_ns=",\"pidNamespace\":\"$orca_agent_ns\"" ;; *) orca_agent_ns= ;; esac
     case "$orca_agent_start" in ""|*[!0-9]*) ;; *)
-      [ -z "$orca_agent_boot" ] || orca_agent_process="{\"pid\":$orca_agent_pid,\"platform\":\"linux\",\"startTime\":\"$orca_agent_boot:$orca_agent_start\"}" ;; esac
+      [ -z "$orca_agent_boot" ] || orca_agent_process="{\"pid\":$orca_agent_pid,\"platform\":\"linux\",\"startTime\":\"$orca_agent_boot:$orca_agent_start\"$orca_agent_ns}" ;; esac
   elif case "${OSTYPE-}" in darwin*) ;; *) [ "$(uname -s 2>/dev/null)" = Darwin ] ;; esac; then
     orca_agent_cache= orca_agent_cached= orca_agent_header= orca_agent_key="$orca_agent_pid ${#ORCA_AGENT_LAUNCH_TOKEN}:${ORCA_AGENT_LAUNCH_TOKEN:-}"
     if orca_hook_cache_file; then

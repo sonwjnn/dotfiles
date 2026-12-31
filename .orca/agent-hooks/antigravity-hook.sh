@@ -96,8 +96,13 @@ orca_agent_stat_fields() { orca_agent_ppid=${2-}; orca_agent_start=${20-}; }
             orca_agent_stat_fields ${orca_agent_stat##*) }
           fi ;; esac ;; esac ;; esac
     IFS= read -r orca_agent_boot 2>/dev/null < /proc/sys/kernel/random/boot_id
+    orca_agent_ns= orca_agent_kthreadd= orca_agent_self=
+    IFS= read -r orca_agent_kthreadd 2>/dev/null < /proc/2/comm
+    IFS=" " read -r orca_agent_self orca_agent_line 2>/dev/null < /proc/self/stat
+    [ "$orca_agent_kthreadd $orca_agent_self" = "kthreadd $$" ] || orca_agent_ns=$(readlink /proc/self/ns/pid 2>/dev/null)
+    case "$orca_agent_ns" in "pid:["*"]") orca_agent_ns=",\"pidNamespace\":\"$orca_agent_ns\"" ;; *) orca_agent_ns= ;; esac
     case "$orca_agent_start" in ""|*[!0-9]*) ;; *)
-      [ -z "$orca_agent_boot" ] || orca_agent_process="{\"pid\":$orca_agent_pid,\"platform\":\"linux\",\"startTime\":\"$orca_agent_boot:$orca_agent_start\"}" ;; esac
+      [ -z "$orca_agent_boot" ] || orca_agent_process="{\"pid\":$orca_agent_pid,\"platform\":\"linux\",\"startTime\":\"$orca_agent_boot:$orca_agent_start\"$orca_agent_ns}" ;; esac
   elif case "${OSTYPE-}" in darwin*) ;; *) [ "$(uname -s 2>/dev/null)" = Darwin ] ;; esac; then
     orca_agent_cache= orca_agent_cached= orca_agent_header= orca_agent_key="$orca_agent_pid ${#ORCA_AGENT_LAUNCH_TOKEN}:${ORCA_AGENT_LAUNCH_TOKEN:-}"
     if orca_hook_cache_file; then

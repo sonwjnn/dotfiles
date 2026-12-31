@@ -1203,6 +1203,7 @@ export default function (pi): void {
 
   onStatus('before_agent_start', (event, ctx) => {
     updateRuntimeOmpSessionMetadata(ctx)
+    piUserTurnPending = event?.messageType !== 'custom' && !piInputFromExtension
     post('before_agent_start', { prompt: event.prompt ?? '' })
   })
 
@@ -1214,6 +1215,7 @@ export default function (pi): void {
     piUiPromptDepth = 0
     piTurnInFlight = true
     clearReplyFinish()
+    rememberUserTurnPriorChildren()
     post('agent_start')
   })
 
@@ -1506,6 +1508,34 @@ export default function (pi): void {
     post('compaction_start', { turn_completed_at: replyFinishedAt })
   })
 
+  let piUserTurnPending = false
+  let piInputFromExtension = false
+  let piUserTurnPriorChildren: ReadonlySet<string> | null = null
+  let heldTurnEndPostedGeneration = -1
+
+  onStatus('input', (event) => {
+    piInputFromExtension = event?.source === 'extension'
+  })
+
+  function rememberUserTurnPriorChildren(): void {
+    piUserTurnPriorChildren = piUserTurnPending ? new Set(lifecycleState.active) : null
+    piUserTurnPending = false
+  }
+
+  function forgetUserTurnOnNewChild(id: string): void {
+    if (!piUserTurnPriorChildren?.has(id)) piUserTurnPriorChildren = null
+  }
+
+  function postHeldTurnEnd(): void {
+    if (replyFinishedAt === undefined || replyAborted || !piUserTurnPriorChildren || isTurnInFlight()) return
+    if (heldTurnEndPostedGeneration === lifecycleState.endedRunGeneration) return
+    for (const id of lifecycleState.active) {
+      if (!piUserTurnPriorChildren.has(id)) return
+    }
+    heldTurnEndPostedGeneration = lifecycleState.endedRunGeneration
+    post('held_turn_end', { turn_completed_at: replyFinishedAt })
+  }
+
   pi.on('model_select', (event, ctx) => {
     updateRuntimeOmpSessionMetadata(ctx)
     if (!isOmpRuntime()) return
@@ -1624,6 +1654,7 @@ export default function (pi): void {
     if (isOmpRuntime() && !lifecycleState.ownsPane) return
     lifecycleState.lastChildEventAt = Date.now()
     if (status === 'started') {
+      forgetUserTurnOnNewChild(id)
       lifecycleState.active.add(id)
       if (!subagentDetails.has(id)) subagentDetails.set(id, { nativePublished: false, agentType: readLabel(record.agent), description: readLabel(record.description) ?? readLabel(record.workflowKey) ?? (isOmpRuntime() ? id : undefined), startedAt: Date.now(), workflow: record.mode === 'workflow', parent: readLabel(record.parentWorkflowRunId), registration })
       addNativeCandidate(lifecycleState, id)
@@ -1693,6 +1724,7 @@ export default function (pi): void {
     for (const id of lifecycleState.exited ?? []) forgetSubagent(id)
     if (isHeldByChildren()) {
       lifecycleState.waiting = true
+      postHeldTurnEnd()
       return false
     }
     lifecycleState.waiting = false
